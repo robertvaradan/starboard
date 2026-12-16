@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent bridge</title>
+<style>
+  :root { --bg: #1d2322; --ink: #f5f1e4; --muted: #9aa8a4; --error: #e0805a; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; outline: none; }
+  #frame { max-width: 100%; max-height: 100%; display: block; user-select: none; -webkit-user-drag: none; cursor: crosshair; }
+  #status { position: fixed; left: 8px; bottom: 6px; color: var(--muted); pointer-events: none; }
+  #status.error { color: var(--error); }
+</style>
+</head>
+<body>
+<div id="stage" tabindex="0"><img id="frame" alt="" draggable="false"></div>
+<div id="status"></div>
+<script>
+"use strict";
+const token = "__BRIDGE_TOKEN__";
+const stage = document.getElementById("stage");
+const frame = document.getElementById("frame");
+const status = document.getElementById("status");
+const headers = { "Content-Type": "application/json", "X-Bridge-Token": token };
+let queue = [];
+let sending = false;
+let shown = null;
+
+function report(text, error) {
+  status.textContent = text;
+  status.className = error ? "error" : "";
+}
+
+async function nextFrame() {
+  try {
+    const response = await fetch("/frame.jpg", { headers: { "X-Bridge-Token": token }, cache: "no-store" });
+    if (!response.ok) throw new Error((await response.json()).error || response.statusText);
+    const url = URL.createObjectURL(await response.blob());
+    await new Promise((resolve) => { frame.onload = resolve; frame.onerror = resolve; frame.src = url; });
+    if (shown) URL.revokeObjectURL(shown);
+    shown = url;
+    report("", false);
+    requestAnimationFrame(nextFrame);
+  } catch (error) {
+    report(String(error.message || error), true);
+    setTimeout(nextFrame, 1000);
+  }
+}
+
+function point(event) {
+  const r = frame.getBoundingClientRect();
+  return [(event.clientX - r.left) / r.width, (event.clientY - r.top) / r.height];
+}
+function modifiers(event) {
+  return { alt: event.altKey, ctrl: event.ctrlKey, shift: event.shiftKey, mac_cmd: event.metaKey };
+}
+function push(event) {
+  const last = queue[queue.length - 1];
+  if (event.type === "pointer_move" && last && last.type === "pointer_move") queue[queue.length - 1] = event;
+  else queue.push(event);
+  flush();
+}
+async function flush() {
+  if (sending || queue.length === 0) return;
+  sending = true;
+  const events = queue;
+  queue = [];
+  try {
+    const response = await fetch("/input", { method: "POST", headers, body: JSON.stringify({ events }) });
+    if (!response.ok) report((await response.json()).error, true);
+  } catch (error) {
+    report(String(error.message || error), true);
+  }
+  sending = false;
+  flush();
+}
+const buttons = ["primary", "middle", "secondary"];
+frame.addEventListener("pointermove", (e) => { const [x, y] = point(e); push({ type: "pointer_move", x, y }); });
+frame.addEventListener("pointerdown", (e) => {
+  stage.focus();
+  frame.setPointerCapture(e.pointerId);
+  const [x, y] = point(e);
+  push({ type: "pointer_button", x, y, button: buttons[e.button] || "primary", pressed: true, modifiers: modifiers(e) });
+  e.preventDefault();
+});
+frame.addEventListener("pointerup", (e) => {
+  const [x, y] = point(e);
+  push({ type: "pointer_button", x, y, button: buttons[e.button] || "primary", pressed: false, modifiers: modifiers(e) });
+});
+frame.addEventListener("contextmenu", (e) => e.preventDefault());
+frame.addEventListener("wheel", (e) => {
+  const scale = e.deltaMode === 1 ? 20 : e.deltaMode === 2 ? 400 : 1;
+  push({ type: "wheel", dx: -e.deltaX * scale, dy: -e.deltaY * scale, modifiers: modifiers(e) });
+  e.preventDefault();
+}, { passive: false });
+function key(e, pressed) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") return;
+  push({ type: "key", key: e.key, pressed, repeat: e.repeat, modifiers: modifiers(e) });
+  if (pressed && e.key.length === 1 && !e.ctrlKey && !e.metaKey) push({ type: "text", text: e.key });
+  e.preventDefault();
+}
+stage.addEventListener("keydown", (e) => key(e, true));
+stage.addEventListener("keyup", (e) => key(e, false));
+stage.addEventListener("paste", (e) => push({ type: "text", text: e.clipboardData.getData("text") }));
+stage.focus();
+nextFrame();
+</script>
+</body>
+</html>

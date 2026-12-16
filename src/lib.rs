@@ -1,0 +1,19 @@
+//! The game-agnostic layer shared by games built on wgpu and egui: files,
+//! time and start-up that work the same natively and in the browser, plus
+//! the tooling that lets scripts and agents drive a game: headless frames,
+//! a loopback HTTP bridge and a registry of named widgets.
+pub mod agent_bridge;
+pub mod fs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod headless;
+pub mod shell;
+pub mod time;
+pub mod widgets;
+
+/// This process's id, or 0 in the browser, which has no processes.
+pub fn process_id() -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    return 0;
+    #[cfg(not(target_arch = "wasm32"))]
+    std::process::id()
+}

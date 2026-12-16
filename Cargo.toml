@@ -1,0 +1,47 @@
+[package]
+name = "starboard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Game-agnostic shell for wgpu + egui games that run natively and in the browser"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertvaradan/starboard"
+readme = "README.md"
+keywords = ["gamedev", "wgpu", "egui", "webgpu", "wasm"]
+categories = ["game-development", "wasm"]
+
+[dependencies]
+anyhow = "1.0"
+egui = "=0.33.3"
+serde_json = "1.0"
+eframe = { version = "=0.33.3", default-features = false, features = ["wgpu", "default_fonts"] }
+wgpu = { version = "=27.0.1", default-features = false, features = ["std", "wgsl"] }
+web-time = "1.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wayland"] }
+wgpu = { version = "=27.0.1", default-features = false, features = ["vulkan", "metal"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "=27.0.1", default-features = false, features = ["webgpu"] }
+console_error_panic_hook = "0.1"
+js-sys = "0.3.107"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = { version = "0.3.107", features = [
+    "Window",
+    "IdbFactory",
+    "IdbDatabase",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "Document",
+    "Element",
+    "Event",
+    "HtmlCanvasElement",
+    "Location",
+    "console",
+] }
