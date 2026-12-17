@@ -31,6 +31,8 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4.80"
 web-sys = { version = "0.3.107", features = [
     "Window",
+    "DomException",
+    "EventTarget",
     "IdbFactory",
     "IdbDatabase",
     "IdbObjectStore",

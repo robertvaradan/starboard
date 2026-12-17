@@ -8,7 +8,7 @@ game on this stack needs to start, save and be driven by tools.
 | Module | Natively | In the browser |
 | --- | --- | --- |
 | `shell` | `wgpu_setup` picks Vulkan or Metal | `run` starts the app on a canvas; `page_args` turns `?a&b=c` into `--a --b c`; `show_progress` and `yield_to_page` drive a loading bar through long start-up work |
-| `fs` | re-exports `std::fs` | the same API over an in-memory tree saved to IndexedDB; `mount` loads it |
+| `fs` | re-exports `std::fs` | the same API over an in-memory tree saved to IndexedDB; `mount` loads it, `save_error` tells when the browser could not store a change |
 | `time` | `Instant`, `SystemTime` | the same types, backed by `performance.now()` |
 | `headless` | runs an app with no window and saves screenshots | — |
 | `agent_bridge` | a loopback HTTP bridge with a token, for scripts and agents | — |

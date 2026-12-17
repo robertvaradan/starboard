@@ -2,29 +2,39 @@
 //! memory and saved to IndexedDB, which [`mount`] loads before the game starts.
 //!
 //! Use these functions in place of `std::fs` and of `Path::exists`,
-//! `Path::try_exists`, `Path::is_dir` and `Path::is_file`, which only see
-//! the native disk.
+//! `Path::try_exists`, `Path::is_dir`, `Path::is_file`, `Path::metadata`,
+//! `Path::read_dir` and `Path::canonicalize`, which only see the native disk.
+//!
+//! The browser finds out later whether a change could be stored, so a game
+//! should also watch [`save_error`].
 use std::{io, path::Path};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use std::fs::{
-    DirEntry, File, Metadata, OpenOptions, ReadDir, copy, create_dir, create_dir_all, metadata,
-    read, read_dir, read_to_string, remove_dir, remove_dir_all, remove_file, rename, write,
+    DirEntry, File, Metadata, OpenOptions, ReadDir, canonicalize, copy, create_dir, create_dir_all,
+    metadata, read, read_dir, read_to_string, remove_dir, remove_dir_all, remove_file, rename,
+    write,
 };
 
 #[cfg(target_arch = "wasm32")]
 mod web;
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    DirEntry, File, FileType, Metadata, OpenOptions, ReadDir, copy, create_dir, create_dir_all,
-    metadata, mount, read, read_dir, read_to_string, remove_dir, remove_dir_all, remove_file,
-    rename, write,
+    DirEntry, File, FileType, Metadata, OpenOptions, ReadDir, canonicalize, copy, create_dir,
+    create_dir_all, metadata, mount, read, read_dir, read_to_string, remove_dir, remove_dir_all,
+    remove_file, rename, save_error, write,
 };
 
 /// Natively there is nothing to load.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn mount(_name: &str) -> anyhow::Result<()> {
     Ok(())
+}
+
+/// Natively every failure is returned by the call that caused it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_error() -> Option<String> {
+    None
 }
 
 pub fn try_exists(path: impl AsRef<Path>) -> io::Result<bool> {

@@ -2,18 +2,27 @@
 //! immediate as on a native disk, and every change is written through to an
 //! IndexedDB store that [`mount`] reads back on the next visit.
 //!
+//! IndexedDB answers later, so a change is never refused where it is made.
+//! Everything changed before the code returns to the browser is stored in one
+//! transaction, all or nothing. What could not be stored is tried again with
+//! the next change; until it succeeds, [`save_error`] says why, and the
+//! browser asks before leaving the page.
+//!
 //! Paths are Unix-style. Relative paths start at the root, which stands in
 //! for the native game's working directory.
 use anyhow::{Context, anyhow};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io,
     path::{Component, Path, PathBuf},
+    rc::Rc,
 };
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use web_sys::{IdbDatabase, IdbOpenDbRequest, IdbRequest, IdbTransactionMode};
+use web_sys::{
+    DomException, IdbDatabase, IdbOpenDbRequest, IdbRequest, IdbTransaction, IdbTransactionMode,
+};
 use web_time::{Duration, SystemTime, UNIX_EPOCH};
 
 const STORE: &str = "files";
@@ -21,13 +30,23 @@ const STORE: &str = "files";
 struct Disk {
     files: BTreeMap<String, (Vec<u8>, SystemTime)>,
     dirs: BTreeSet<String>,
-    db: Option<IdbDatabase>,
+    /// The database's name and connection, once mounted.
+    db: Option<(String, IdbDatabase)>,
+    /// What IndexedDB has yet to be given.
+    changed: BTreeSet<String>,
+    /// [`store_changes`] runs once the current code returns to the browser.
+    queued: bool,
+    /// Why the newest change to fail is not stored.
+    failure: Option<String>,
 }
 thread_local! {
     static DISK: RefCell<Disk> = RefCell::new(Disk {
         files: BTreeMap::new(),
         dirs: BTreeSet::from(["/".to_owned()]),
         db: None,
+        changed: BTreeSet::new(),
+        queued: false,
+        failure: None,
     });
 }
 
@@ -76,22 +95,125 @@ fn inside(key: &str) -> String {
     }
 }
 
-/// Writes one change through to IndexedDB; `None` deletes.
-fn persist(disk: &Disk, key: &str, value: Option<JsValue>) {
-    let Some(db) = &disk.db else { return };
-    let outcome = (|| -> Result<(), JsValue> {
-        let store = db
-            .transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite)?
-            .object_store(STORE)?;
-        let name = JsValue::from_str(key);
-        match value {
-            Some(value) => store.put_with_key(&value, &name)?,
-            None => store.delete(&name)?,
+/// Why changes are not stored, until they are. They stay readable and are
+/// tried again with the next change, but are gone once the page closes.
+pub fn save_error() -> Option<String> {
+    DISK.with(|disk| disk.borrow().failure.clone())
+}
+
+/// Has the file or folder `key`, or its absence, stored.
+fn persist(disk: &mut Disk, key: &str) {
+    if disk.db.is_none() {
+        return;
+    }
+    disk.changed.insert(key.to_owned());
+    if !std::mem::replace(&mut disk.queued, true) {
+        wasm_bindgen_futures::spawn_local(store_changes());
+    }
+}
+/// Stores everything changed so far as it is now.
+async fn store_changes() {
+    let (name, db, mut names) = {
+        let Some(batch) = DISK.with(|disk| {
+            let disk = &mut *disk.borrow_mut();
+            disk.queued = false;
+            let (name, db) = disk.db.clone()?;
+            Some((name, db, std::mem::take(&mut disk.changed)))
+        }) else {
+            return;
         };
-        Ok(())
-    })();
-    if let Err(e) = outcome {
-        web_sys::console::error_2(&JsValue::from_str(&format!("Cannot save {key}")), &e);
+        batch
+    };
+    if names.is_empty() {
+        return;
+    }
+    // Nothing may be awaited before the transaction is sent, or leaving the
+    // page right after a change would lose it.
+    let outcome = match send(&db, &names) {
+        Ok(sent) => finished(&sent).await,
+        // Browsers may drop a connection, such as when the player clears the
+        // site's data. Everything is still in memory, so start again.
+        Err(_) => match open(&name).await {
+            Ok((db, created)) => {
+                DISK.with(|disk| {
+                    let disk = &mut *disk.borrow_mut();
+                    if created {
+                        names.extend(disk.files.keys().chain(&disk.dirs).cloned());
+                    }
+                    disk.db = Some((name, db.clone()));
+                });
+                match send(&db, &names) {
+                    Ok(sent) => finished(&sent).await,
+                    Err(e) => Err(describe(&e)),
+                }
+            }
+            Err(e) => Err(describe(&e)),
+        },
+    };
+    DISK.with(|disk| {
+        let disk = &mut *disk.borrow_mut();
+        match outcome {
+            Ok(()) if disk.changed.is_empty() => disk.failure = None,
+            // Storage works again, or something newer is already queued.
+            Ok(()) => {
+                if !std::mem::replace(&mut disk.queued, true) {
+                    wasm_bindgen_futures::spawn_local(store_changes());
+                }
+            }
+            Err(e) => {
+                web_sys::console::error_1(&format!("Cannot store files: {e}").into());
+                disk.changed.append(&mut names);
+                disk.failure = Some(e);
+            }
+        }
+    });
+}
+/// Starts one transaction that makes `names` in IndexedDB match memory.
+fn send(db: &IdbDatabase, names: &BTreeSet<String>) -> Result<IdbTransaction, JsValue> {
+    let transaction = db.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite)?;
+    let filled = DISK.with(|disk| {
+        let disk = disk.borrow();
+        let store = transaction.object_store(STORE)?;
+        for key in names {
+            let name = JsValue::from_str(key);
+            if let Some((bytes, modified)) = disk.files.get(key) {
+                store.put_with_key(&file_value(bytes, *modified), &name)?;
+            } else if disk.dirs.contains(key) {
+                store.put_with_key(&JsValue::NULL, &name)?;
+            } else {
+                store.delete(&name)?;
+            }
+        }
+        // Left to commit by itself, it would be dropped with a closing page.
+        // web-sys calls this deprecated; the IndexedDB standard does not.
+        #[allow(deprecated)]
+        transaction.commit()
+    });
+    if let Err(e) = filled {
+        let _ = transaction.abort();
+        return Err(e);
+    }
+    Ok(transaction)
+}
+async fn finished(transaction: &IdbTransaction) -> Result<(), String> {
+    let promise = js_sys::Promise::new(&mut |resolve, reject| {
+        transaction.set_oncomplete(Some(&resolve));
+        transaction.set_onabort(Some(&reject));
+    });
+    match wasm_bindgen_futures::JsFuture::from(promise).await {
+        Ok(_) => Ok(()),
+        Err(_) => Err(transaction
+            .error()
+            .map_or_else(|| "The browser stopped the write".into(), |e| describe(&e))),
+    }
+}
+fn describe(e: &JsValue) -> String {
+    match e.dyn_ref::<DomException>() {
+        // Browsers leave this one's message empty or unhelpful.
+        Some(e) if e.name() == "QuotaExceededError" => "Storage is full".into(),
+        Some(e) if !e.message().is_empty() => e.message(),
+        Some(e) => e.name(),
+        None => e.as_string().unwrap_or_else(|| format!("{e:?}")),
     }
 }
 fn file_value(bytes: &[u8], modified: SystemTime) -> JsValue {
@@ -102,12 +224,11 @@ fn file_value(bytes: &[u8], modified: SystemTime) -> JsValue {
     js_sys::Array::of2(&js_sys::Uint8Array::from(bytes), &JsValue::from_f64(ms)).into()
 }
 fn put_file(disk: &mut Disk, key: String, bytes: Vec<u8>) {
-    let now = SystemTime::now();
-    persist(disk, &key, Some(file_value(&bytes, now)));
-    disk.files.insert(key, (bytes, now));
+    persist(disk, &key);
+    disk.files.insert(key, (bytes, SystemTime::now()));
 }
 fn put_dir(disk: &mut Disk, key: String) {
-    persist(disk, &key, Some(JsValue::NULL));
+    persist(disk, &key);
     disk.dirs.insert(key);
 }
 
@@ -180,7 +301,7 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     let key = key(path.as_ref())?;
     with(|disk| {
         disk.files.remove(&key).ok_or_else(|| not_found(&key))?;
-        persist(disk, &key, None);
+        persist(disk, &key);
         Ok(())
     })
 }
@@ -209,7 +330,7 @@ pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
             ));
         }
         disk.dirs.remove(&key);
-        persist(disk, &key, None);
+        persist(disk, &key);
         Ok(())
     })
 }
@@ -222,22 +343,28 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
         for k in children(disk, &key) {
             disk.files.remove(&k);
             disk.dirs.remove(&k);
-            persist(disk, &k, None);
+            persist(disk, &k);
         }
         if key != "/" {
             disk.dirs.remove(&key);
-            persist(disk, &key, None);
+            persist(disk, &key);
         }
         Ok(())
     })
+}
+/// The absolute path of an existing file or folder.
+pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let key = key(path.as_ref())?;
+    metadata(&key)?;
+    Ok(key.into())
 }
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     let (from, to) = (key(from.as_ref())?, key(to.as_ref())?);
     with(|disk| {
         parent_exists(disk, &to)?;
         if let Some((bytes, modified)) = disk.files.remove(&from) {
-            persist(disk, &from, None);
-            persist(disk, &to, Some(file_value(&bytes, modified)));
+            persist(disk, &from);
+            persist(disk, &to);
             disk.files.insert(to, (bytes, modified));
             return Ok(());
         }
@@ -253,9 +380,9 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
         }
         for old in std::iter::once(from.clone()).chain(children(disk, &from)) {
             let new = format!("{to}{}", &old[from.len()..]);
-            persist(disk, &old, None);
+            persist(disk, &old);
             if let Some((bytes, modified)) = disk.files.remove(&old) {
-                persist(disk, &new, Some(file_value(&bytes, modified)));
+                persist(disk, &new);
                 disk.files.insert(new, (bytes, modified));
             } else {
                 disk.dirs.remove(&old);
@@ -391,11 +518,11 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     })
 }
 
-/// A file being written. Each write is saved at once.
+/// An open file. Each write is saved at once.
 pub struct File {
     key: String,
-    data: Vec<u8>,
-    read_at: usize,
+    at: usize,
+    append: bool,
 }
 impl File {
     pub fn create(path: impl AsRef<Path>) -> io::Result<File> {
@@ -408,22 +535,35 @@ impl File {
     pub fn open(path: impl AsRef<Path>) -> io::Result<File> {
         OpenOptions::new().read(true).open(path)
     }
+    /// Does not wait for storage; see [`save_error`].
     pub fn sync_all(&self) -> io::Result<()> {
         Ok(())
     }
+    /// Does not wait for storage; see [`save_error`].
     pub fn sync_data(&self) -> io::Result<()> {
         Ok(())
     }
 }
 impl io::Write for File {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.data.extend_from_slice(buf);
-        let (key, data) = (self.key.clone(), self.data.clone());
         with(|disk| {
-            put_file(disk, key, data);
-            Ok(())
-        })?;
-        Ok(buf.len())
+            let (data, modified) = disk
+                .files
+                .get_mut(&self.key)
+                .ok_or_else(|| not_found(&self.key))?;
+            if self.append {
+                self.at = data.len();
+            }
+            let end = self.at + buf.len();
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            data[self.at..end].copy_from_slice(buf);
+            *modified = SystemTime::now();
+            self.at = end;
+            persist(disk, &self.key);
+            Ok(buf.len())
+        })
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -431,17 +571,22 @@ impl io::Write for File {
 }
 impl io::Read for File {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let rest = &self.data[self.read_at.min(self.data.len())..];
-        let n = rest.len().min(buf.len());
-        buf[..n].copy_from_slice(&rest[..n]);
-        self.read_at += n;
-        Ok(n)
+        with(|disk| {
+            let (data, _) = disk
+                .files
+                .get(&self.key)
+                .ok_or_else(|| not_found(&self.key))?;
+            let rest = &data[self.at.min(data.len())..];
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            self.at += n;
+            Ok(n)
+        })
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct OpenOptions {
-    write: bool,
     append: bool,
     truncate: bool,
     create: bool,
@@ -454,8 +599,7 @@ impl OpenOptions {
     pub fn read(&mut self, _: bool) -> &mut Self {
         self
     }
-    pub fn write(&mut self, on: bool) -> &mut Self {
-        self.write = on;
+    pub fn write(&mut self, _: bool) -> &mut Self {
         self
     }
     pub fn append(&mut self, on: bool) -> &mut Self {
@@ -476,34 +620,27 @@ impl OpenOptions {
     }
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         let key = key(path.as_ref())?;
-        let existing = with(|disk| Ok(disk.files.get(&key).map(|(b, _)| b.clone())))?;
-        let data = match existing {
-            Some(_) if self.create_new => {
+        with(|disk| {
+            if disk.dirs.contains(&key) {
+                return Err(error(io::ErrorKind::IsADirectory, "Is a folder", &key));
+            }
+            let exists = disk.files.contains_key(&key);
+            if exists && self.create_new {
                 return Err(error(io::ErrorKind::AlreadyExists, "Already exists", &key));
             }
-            Some(_) if self.truncate => vec![],
-            Some(bytes) => bytes,
-            None if self.create || self.create_new => {
-                with(|disk| {
-                    parent_exists(disk, &key)?;
-                    put_file(disk, key.clone(), vec![]);
-                    Ok(())
-                })?;
-                vec![]
+            if !exists && !self.create && !self.create_new {
+                return Err(not_found(&key));
             }
-            None => return Err(not_found(&key)),
-        };
-        // Without append, writes would overwrite from the start; the game
-        // only ever writes whole new files, so start empty unless appending.
-        let data = if self.write && !self.append {
-            vec![]
-        } else {
-            data
-        };
+            if !exists || self.truncate {
+                parent_exists(disk, &key)?;
+                put_file(disk, key.clone(), vec![]);
+            }
+            Ok(())
+        })?;
         Ok(File {
             key,
-            data,
-            read_at: 0,
+            at: 0,
+            append: self.append,
         })
     }
 }
@@ -511,48 +648,60 @@ impl OpenOptions {
 /// Resolves when an IndexedDB request succeeds.
 async fn request(r: &IdbRequest) -> Result<JsValue, JsValue> {
     let promise = js_sys::Promise::new(&mut |resolve, reject| {
-        let done = r.clone();
-        let ok = Closure::once_into_js(move |_: web_sys::Event| {
-            let _ = resolve.call1(&JsValue::NULL, &done.result().unwrap_or(JsValue::NULL));
-        });
-        let failed = Closure::once_into_js(move |_: web_sys::Event| {
-            let _ = reject.call1(
-                &JsValue::NULL,
-                &JsValue::from_str("IndexedDB request failed"),
-            );
-        });
-        r.set_onsuccess(Some(ok.unchecked_ref()));
-        r.set_onerror(Some(failed.unchecked_ref()));
+        r.set_onsuccess(Some(&resolve));
+        r.set_onerror(Some(&reject));
     });
-    wasm_bindgen_futures::JsFuture::from(promise).await
+    match wasm_bindgen_futures::JsFuture::from(promise).await {
+        Ok(_) => r.result(),
+        Err(_) => Err(r.error()?.map_or(JsValue::NULL, Into::into)),
+    }
+}
+/// Opens the database `name`, and says whether it had to be created.
+async fn open(name: &str) -> Result<(IdbDatabase, bool), JsValue> {
+    let factory = web_sys::window()
+        .ok_or("No browser window")?
+        .indexed_db()?
+        .ok_or("This browser keeps no IndexedDB, so nothing can be saved")?;
+    let open: IdbOpenDbRequest = factory.open_with_u32(name, 1)?;
+    let created = Rc::new(Cell::new(false));
+    let upgrade = Closure::<dyn FnMut()>::new({
+        let (open, created) = (open.clone(), created.clone());
+        move || {
+            created.set(true);
+            if let Ok(db) = open.result().and_then(JsCast::dyn_into::<IdbDatabase>) {
+                let _ = db.create_object_store(STORE);
+            }
+        }
+    });
+    open.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
+    let db = request(&open).await?.dyn_into()?;
+    open.set_onupgradeneeded(None);
+    Ok((db, created.get()))
+}
+/// Has the browser ask before the page closes while changes are not stored.
+fn guard_leaving() {
+    let ask = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
+        if save_error().is_some() {
+            event.prevent_default();
+        }
+    });
+    if let Some(window) = web_sys::window() {
+        let _ =
+            window.add_event_listener_with_callback("beforeunload", ask.as_ref().unchecked_ref());
+    }
+    ask.forget();
 }
 fn js(e: JsValue) -> anyhow::Error {
-    anyhow!("{e:?}")
+    anyhow!(describe(&e))
 }
 
 /// Opens the IndexedDB database `name` and loads every saved file into
 /// memory. Call once, before anything reads a file.
 pub async fn mount(name: &str) -> anyhow::Result<()> {
-    let factory = web_sys::window()
-        .context("No browser window")?
-        .indexed_db()
-        .map_err(js)?
-        .context("This browser keeps no IndexedDB, so nothing can be saved")?;
-    let open: IdbOpenDbRequest = factory.open_with_u32(name, 1).map_err(js)?;
-    let upgrade = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
-        let db = event
-            .target()
-            .and_then(|t| t.dyn_into::<IdbRequest>().ok())
-            .and_then(|r| r.result().ok())
-            .and_then(|r| r.dyn_into::<IdbDatabase>().ok());
-        if let Some(db) = db {
-            let _ = db.create_object_store(STORE);
-        }
-    });
-    open.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
-    let db: IdbDatabase = request(&open).await.map_err(js)?.dyn_into().map_err(js)?;
-    open.set_onupgradeneeded(None);
-    drop(upgrade);
+    let (db, _) = open(name)
+        .await
+        .map_err(js)
+        .context("Cannot open this browser's storage")?;
     // Both requests go out before awaiting: the transaction closes once idle.
     let store = db
         .transaction_with_str(STORE)
@@ -586,7 +735,8 @@ pub async fn mount(name: &str) -> anyhow::Result<()> {
                 at = parent(p);
             }
         }
-        disk.db = Some(db);
+        disk.db = Some((name.to_owned(), db));
     });
+    guard_leaving();
     Ok(())
 }
