@@ -83,30 +83,43 @@ mod web {
         }
     }
 
-    /// Fills the page's progress bar `bar_id` to `fraction` (0 to 1) and
-    /// names the step. The page draws it: the bar's `--done` CSS property
-    /// holds the fraction and its `data-label` attribute the step.
-    pub fn show_progress(bar_id: &str, fraction: f32, label: &str) {
+    /// Moves the page's progress bar `bar_id` to `fraction` (0 to 1) over
+    /// `seconds`, and names the step. The page draws it from the bar's
+    /// `--done` and `--seconds` CSS properties and its `data-label`
+    /// attribute. Give the step's expected length and its end, then
+    /// [`yield_to_page`] before running it: a page that animates the fill
+    /// with a transform keeps it moving while the step blocks the thread.
+    pub fn show_progress(bar_id: &str, fraction: f32, seconds: f32, label: &str) {
         if let Some(bar) = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id(bar_id))
         {
-            let _ = bar
-                .unchecked_ref::<web_sys::HtmlElement>()
-                .style()
-                .set_property("--done", &fraction.clamp(0.0, 1.0).to_string());
+            let style = bar.unchecked_ref::<web_sys::HtmlElement>().style();
+            let _ = style.set_property("--done", &fraction.clamp(0.0, 1.0).to_string());
+            let _ = style.set_property("--seconds", &format!("{}s", seconds.max(0.0)));
             let _ = bar.set_attribute("data-label", label);
         }
     }
 
-    /// Hands the page's one thread back to the browser for a moment, so it
-    /// can repaint (a progress bar, say) between long steps of work.
-    /// A timer, not an animation frame: those pause in background tabs.
+    /// Hands the page's one thread back to the browser until it has drawn
+    /// a frame, so changes such as [`show_progress`] show before the next
+    /// long step. Background tabs draw no frames; there it waits 100 ms.
     pub async fn yield_to_page() {
+        use wasm_bindgen::closure::Closure;
         let promise = js_sys::Promise::new(&mut |resolve, _| {
-            if let Some(window) = web_sys::window() {
-                let _ = window.set_timeout_with_callback(&resolve);
-            }
+            let Some(window) = web_sys::window() else {
+                let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+                return;
+            };
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 100);
+            // The frame's callbacks run before it is drawn; a timer queued
+            // from one runs after.
+            let after_frame = Closure::once_into_js(move || {
+                if let Some(window) = web_sys::window() {
+                    let _ = window.set_timeout_with_callback(&resolve);
+                }
+            });
+            let _ = window.request_animation_frame(after_frame.unchecked_ref());
         });
         let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
     }
