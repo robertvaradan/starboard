@@ -83,6 +83,34 @@ mod web {
         }
     }
 
+    /// Fills the page's progress bar `bar_id` to `fraction` (0 to 1) and
+    /// names the step. The page draws it: the bar's `--done` CSS property
+    /// holds the fraction and its `data-label` attribute the step.
+    pub fn show_progress(bar_id: &str, fraction: f32, label: &str) {
+        if let Some(bar) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(bar_id))
+        {
+            let _ = bar
+                .unchecked_ref::<web_sys::HtmlElement>()
+                .style()
+                .set_property("--done", &fraction.clamp(0.0, 1.0).to_string());
+            let _ = bar.set_attribute("data-label", label);
+        }
+    }
+
+    /// Hands the page's one thread back to the browser for a moment, so it
+    /// can repaint (a progress bar, say) between long steps of work.
+    /// A timer, not an animation frame: those pause in background tabs.
+    pub async fn yield_to_page() {
+        let promise = js_sys::Promise::new(&mut |resolve, _| {
+            if let Some(window) = web_sys::window() {
+                let _ = window.set_timeout_with_callback(&resolve);
+            }
+        });
+        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    }
+
     /// Runs the app on the canvas `canvas_id` until the page closes. Call
     /// from `main` on wasm; it returns at once and runs on the page's loop.
     pub fn run(
