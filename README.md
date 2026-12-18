@@ -56,6 +56,31 @@ fn main() {
 The page needs a `<canvas id="game">` and an element `id="status"` for start-up
 errors.
 
+## Sound: starboard-audio
+
+An optional crate in this workspace (`audio/`), kept apart so games without
+sound don't build cpal. It plays natively through the default device (cpal)
+and in the browser through Web Audio on the page's one thread, starting at
+the player's first click or keypress, with buffers queued 70 ms ahead so a
+slow frame costs a gap rather than lost sound. It ships no sounds: a game
+brings its own files and cue names.
+
+```toml
+starboard-audio = { git = "https://github.com/robertvaradan/starboard" }
+```
+
+- `Audio`: start cues by name from an `Emitter` (`At` a point in the world,
+  through the `Speaker`, or `Ambient` all around); steer each `Handle`'s gain,
+  pitch and position, and stop it with a fade. Set a `Listener` (position,
+  forward, up) each frame, then call `update`. Sounds behind the listener are
+  darker and a little quieter; the loudspeaker band-limits, clips and crackles.
+- `mix::Mixer`: fire-and-forget shots (clips, knocks, tones), fixed loops, an
+  overall gain and a peak limiter, plus the game's own voices through the
+  `Extension` trait, for synthesis or buses the crate doesn't have.
+- `output::Output` sends it to the device, the page, a `Recorder` advanced in
+  step with a headless run's frames, or nowhere.
+- `bank` decodes mono Ogg Vorbis (pure Rust) and 16-bit mono WAV.
+
 ## Building for the browser
 
 `tools/build-web.sh` builds the wasm, runs `wasm-bindgen --target web`, and

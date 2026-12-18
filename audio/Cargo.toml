@@ -1,0 +1,32 @@
+[package]
+name = "starboard-audio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Game-agnostic sound for starboard games: a mixer that plays natively and in the browser on one thread"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertvaradan/starboard"
+keywords = ["gamedev", "audio", "wasm", "webaudio"]
+categories = ["game-development", "multimedia::audio", "wasm"]
+
+[dependencies]
+anyhow = "1.0"
+# Ogg Vorbis, in pure Rust, so the browser decodes the same way.
+lewton = "0.10"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cpal = "0.16"
+
+# The browser plays through Web Audio on the page's one thread.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+web-sys = { version = "0.3.107", features = [
+    "Window",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioContextState",
+    "AudioDestinationNode",
+    "AudioNode",
+    "EventTarget",
+] }

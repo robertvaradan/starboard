@@ -50,3 +50,7 @@ web-sys = { version = "0.3.107", features = [
     "MouseEvent",
     "console",
 ] }
+
+# The engine and its optional crates, which games depend on one by one.
+[workspace]
+members = [".", "audio"]
