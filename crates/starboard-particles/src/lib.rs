@@ -18,12 +18,11 @@
 //!
 //! [`base::Particles`] is a [`starboard_render::RenderFeature`]; its smoke is
 //! a post step ([`base::SmokeResolve`]) that a game places before the
-//! composite in its chain. Layers: `oneshot` (feature `oneshot`) and
+//! composite in its chain. Layers: [`oneshot`] (feature `oneshot`) and
 //! `continuous` (feature `continuous`).
 pub mod base;
 #[cfg(feature = "continuous")]
 #[allow(unused_variables, dead_code, clippy::ptr_arg)]
 pub mod continuous;
 #[cfg(feature = "oneshot")]
-#[allow(unused_variables, dead_code, clippy::ptr_arg)]
 pub mod oneshot;

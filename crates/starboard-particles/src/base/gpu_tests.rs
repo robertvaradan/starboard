@@ -13,15 +13,15 @@ use starboard_render::{
 };
 use wgpu::util::DeviceExt as _;
 
-struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+pub(crate) struct Gpu {
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
     egui: egui_wgpu::Renderer,
 }
 
 /// A device with the default (WebGPU) limits, a hardware adapter if there
 /// is one, else a software one.
-fn gpu() -> Option<Gpu> {
+pub(crate) fn gpu() -> Option<Gpu> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     for fallback in [false, true] {
         let Ok(adapter) =
@@ -58,8 +58,8 @@ fn gpu() -> Option<Gpu> {
 }
 
 /// One core view with a [`Particles`] feature on it.
-struct Rig {
-    g: Gpu,
+pub(crate) struct Rig {
+    pub(crate) g: Gpu,
     renderer: Renderer,
     view: ViewId,
     id: FeatureId,
@@ -108,11 +108,11 @@ impl Rig {
         }
     }
 
-    fn plain(g: Gpu, config: Config) -> Self {
+    pub(crate) fn plain(g: Gpu, config: Config) -> Self {
         Self::new(g, view_settings(false), Hooks::default(), config)
     }
 
-    fn p(&mut self) -> &mut Particles {
+    pub(crate) fn p(&mut self) -> &mut Particles {
         self.renderer.feature_mut::<Particles>(self.id).unwrap()
     }
 
@@ -122,7 +122,7 @@ impl Rig {
     }
 
     /// Runs one frame of the view (compute, scene, post) and waits for it.
-    fn frame(&mut self) {
+    pub(crate) fn frame(&mut self) {
         self.frames += 1;
         self.renderer
             .render(
@@ -148,7 +148,7 @@ impl Rig {
             .expect("GPU finished");
     }
 
-    fn states(&mut self, first: u32, count: u32) -> Vec<f32> {
+    pub(crate) fn states(&mut self, first: u32, count: u32) -> Vec<f32> {
         floats(&self.state_bytes(first, count))
     }
 
@@ -245,7 +245,7 @@ fn read_f16(g: &Gpu, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
         .collect()
 }
 
-fn recipe(name: &str, wgsl: &str) -> Recipe {
+pub(crate) fn recipe(name: &str, wgsl: &str) -> Recipe {
     Recipe {
         name: name.into(),
         wgsl: wgsl.into(),

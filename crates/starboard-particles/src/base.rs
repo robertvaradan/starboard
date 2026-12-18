@@ -81,7 +81,7 @@ pub use prelude::{GpuViewAxes, Prelude, view_axes};
 pub use smoke::{SmokeResolve, WeightedBlend, resolve_wgsl};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod gpu_tests;
+pub(crate) mod gpu_tests;
 #[cfg(test)]
 mod text_tests;
 
