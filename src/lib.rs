@@ -4,8 +4,10 @@
 //! a loopback HTTP bridge and a registry of named widgets.
 pub mod agent_bridge;
 pub mod fs;
+pub mod gpu_timer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
+pub mod pointer;
 pub mod shell;
 pub mod time;
 pub mod widgets;
