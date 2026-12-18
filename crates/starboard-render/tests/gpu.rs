@@ -1270,3 +1270,86 @@ fn views_are_timed_every_nth_frame() {
     assert!(!renderer.set_gpu_timer(0, 1));
     assert!(views.iter().all(|v| renderer.view_gpu_ms(*v).is_none()));
 }
+
+#[test]
+fn a_feature_reads_the_views_game_slots_from_its_context() {
+    /// Bindings, slot WGSL and the view's composed text, per prepare.
+    type Seen = Vec<(Vec<u32>, String, String)>;
+    struct Reads(Arc<Mutex<Seen>>);
+    impl RenderFeature for Reads {
+        fn prepare(&mut self, ctx: &mut PrepareCtx<'_>) -> Result<()> {
+            let slots = ctx.view.game_slots;
+            let composed = ctx.view.compose(&Hooks::default(), &[Module::Noise], "");
+            self.0.lock().unwrap().push((
+                slots.entries.iter().map(|e| e.binding).collect(),
+                slots.wgsl.clone(),
+                composed,
+            ));
+            Ok(())
+        }
+    }
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let buffer_entry = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let slots = GameSlots {
+        entries: vec![buffer_entry(16), buffer_entry(18)],
+        wgsl: "struct Env { v: vec4<f32> };\n@group(0) @binding(16) var<uniform> a: Env;\n\
+               @group(0) @binding(18) var<uniform> b: Env;\n"
+            .into(),
+    };
+    let view = renderer
+        .create_view(hdr_settings(1), slots.clone(), &mut gpu.egui)
+        .unwrap();
+    renderer.set_shown_size(view, [4, 4]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    renderer.add_feature(view, Box::new(Reads(seen.clone())), 0);
+    // The renderer hands out the same declaration before any frame.
+    let declared = renderer.game_slots(view);
+    assert_eq!(declared.wgsl, slots.wgsl);
+    assert_eq!(declared.entries.len(), 2);
+    let buffers: Vec<wgpu::Buffer> = (0..2)
+        .map(|_| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            })
+        })
+        .collect();
+    renderer
+        .set_slots(
+            view,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: buffers[0].as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: buffers[1].as_entire_binding(),
+                },
+            ],
+        )
+        .unwrap();
+    render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+    let seen = seen.lock().unwrap();
+    let (bindings, wgsl, composed) = &seen[0];
+    assert_eq!(bindings, &[16, 18]);
+    assert_eq!(wgsl, &slots.wgsl);
+    // What the view composes is what a game composing it by hand gets.
+    assert_eq!(
+        composed,
+        &compose(&slots, &Hooks::default(), &[Module::Noise], "")
+    );
+    assert!(composed.contains("@binding(18) var<uniform> b: Env;"));
+}

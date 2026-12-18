@@ -226,9 +226,25 @@ pub struct ViewCtx<'a> {
     pub input: &'a FrameInput,
     /// Group 0: starboard's frame entries plus the view's game slots.
     pub frame_layout: &'a wgpu::BindGroupLayout,
+    /// What the view's game slots were declared with (layout entries and
+    /// WGSL), so a feature can build its pipeline layouts and compose its
+    /// shaders for the view without the game passing them again. A borrow;
+    /// nothing is copied per frame.
+    pub game_slots: &'a GameSlots,
     pub frame_group: &'a wgpu::BindGroup,
 }
 impl ViewCtx<'_> {
+    /// [`crate::wgsl::compose`] for this view: its game slots, the `hooks`
+    /// the game uses, library `modules` and the shader's own `game` source.
+    pub fn compose(
+        &self,
+        hooks: &crate::wgsl::Hooks,
+        modules: &[crate::wgsl::Module],
+        game: &str,
+    ) -> String {
+        crate::wgsl::compose(self.game_slots, hooks, modules, game)
+    }
+
     /// What pipelines for this view must match; see [`crate::pipeline`].
     pub fn pipeline_key(&self) -> crate::pipeline::PipelineKey {
         crate::pipeline::PipelineKey::new(self.settings)

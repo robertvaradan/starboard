@@ -71,7 +71,7 @@ A view costs its targets, three small uniform buffers and one bind group. Nothin
 - standard fog
 - the rest reserved
 
-Bindings 16 and up are the view's `GameSlots`, declared at creation. Their resources can be swapped without rebuilding the view. Starboard-owned shaders (particles, standard fog) see a game's data only through these slots. Groups 1–3 belong to the game's pipelines.
+Bindings 16 and up are the view's `GameSlots`, declared at creation. Their resources can be swapped without rebuilding the view. The view keeps what it was declared with, and hands it out (`Renderer::game_slots(view)`, `ViewCtx::game_slots`, and `ViewCtx::compose(hooks, modules, game)` for the composed text), so a starboard-owned feature builds its pipeline layout and composes its shaders without the game passing the slots twice. Starboard-owned shaders (particles, standard fog) see a game's data only through these slots. Groups 1–3 belong to the game's pipelines.
 
 **WGSL.** `compose(slots, hooks, modules, game)` builds a shader in this order:
 1. the uniformity prefix

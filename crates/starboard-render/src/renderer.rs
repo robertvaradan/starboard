@@ -80,7 +80,7 @@ struct PostChain {
 
 pub(crate) struct ViewState {
     settings: ViewSettings,
-    slot_entries: Vec<wgpu::BindGroupLayoutEntry>,
+    slots: GameSlots,
     shown: [u32; 2],
     layout: wgpu::BindGroupLayout,
     group: Option<wgpu::BindGroup>,
@@ -283,6 +283,7 @@ impl ViewState {
             camera: &self.camera,
             input: &self.input,
             frame_layout: &self.layout,
+            game_slots: &self.slots,
             frame_group: self.group.as_ref().expect("checked before the frame"),
         }
     }
@@ -559,7 +560,7 @@ impl Renderer {
             Output::Texture => None,
         };
         let mut state = ViewState {
-            slot_entries: slots.entries,
+            slots,
             shown,
             layout,
             group: None,
@@ -598,7 +599,7 @@ impl Renderer {
             gpu_ms: None,
             settings,
         };
-        if state.slot_entries.is_empty() {
+        if state.slots.entries.is_empty() {
             state.group = Some(state.build_group(device, &[]));
         }
         self.views.push(Some(state));
@@ -620,7 +621,7 @@ impl Renderer {
     pub fn set_slots(&mut self, view: ViewId, entries: &[wgpu::BindGroupEntry<'_>]) -> Result<()> {
         let device = self.device.clone();
         let state = self.view_mut(view);
-        let want: BTreeSet<u32> = state.slot_entries.iter().map(|e| e.binding).collect();
+        let want: BTreeSet<u32> = state.slots.entries.iter().map(|e| e.binding).collect();
         let got: BTreeSet<u32> = entries.iter().map(|e| e.binding).collect();
         ensure!(
             got.len() == entries.len() && got == want,
@@ -821,6 +822,12 @@ impl Renderer {
     /// The size of the view's output texture: the shown size.
     pub fn output_size(&self, view: ViewId) -> [u32; 2] {
         self.state(view).sizes(&self.device).1
+    }
+
+    /// What the view's game slots were declared with: their layout entries
+    /// and WGSL. Features get the same from [`ViewCtx::game_slots`].
+    pub fn game_slots(&self, view: ViewId) -> &GameSlots {
+        &self.state(view).slots
     }
 
     pub fn frame_layout(&self, view: ViewId) -> &wgpu::BindGroupLayout {
