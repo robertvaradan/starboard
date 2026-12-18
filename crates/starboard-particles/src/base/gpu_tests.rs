@@ -750,9 +750,9 @@ fn draws_are_hard_edged_depth_tested_and_fogged_through_sb_fog() {
     assert!(centre[1] > 0.02 || centre[2] > 0.08, "{centre:?}");
 }
 
-#[test]
-fn smoke_is_order_free_depth_tested_and_resolves_over_the_scene() {
-    let Some(g) = gpu() else { return };
+/// A view that keeps its depth, with an opaque red quad in front of a
+/// half-transparent white smoke puff, and `SmokeResolve` in its chain.
+fn smoke_rig(g: Gpu) -> (Rig, ProgramId) {
     // Smoke is drawn against the scene's depth: the view keeps it.
     let mut rig = Rig::new(g, view_settings(true), Hooks::default(), Config::new(64));
     let mut layout = Layout::default();
@@ -801,6 +801,13 @@ fn smoke_is_order_free_depth_tested_and_resolves_over_the_scene() {
     assert!(!rig.p().has_smoke(), "nothing queued yet");
     let step = rig.p().smoke_resolve();
     rig.renderer.set_post(rig.view, vec![Box::new(step)]);
+    (rig, program)
+}
+
+#[test]
+fn smoke_is_order_free_depth_tested_and_resolves_over_the_scene() {
+    let Some(g) = gpu() else { return };
+    let (mut rig, program) = smoke_rig(g);
     rig.queue(program, &[SbInstance::placed(Mat4::IDENTITY, 0, 2)])
         .unwrap();
     rig.frame();
@@ -820,6 +827,46 @@ fn smoke_is_order_free_depth_tested_and_resolves_over_the_scene() {
     );
     // Outside both, the background is untouched.
     assert_eq!(pixel(&picture, 32, 4)[..3], [0.0, 0.0, 0.0]);
+}
+
+/// The picture's pixel under a point of the view, by clip coordinates
+/// (the test camera is the identity).
+fn at_clip(picture: &[[f32; 4]], size: [u32; 2], x: f32, y: f32) -> [f32; 4] {
+    let px = (((x + 1.0) / 2.0) * size[0] as f32) as u32;
+    let py = (((1.0 - y) / 2.0) * size[1] as f32) as u32;
+    picture[(py.min(size[1] - 1) * size[0] + px.min(size[0] - 1)) as usize]
+}
+
+#[test]
+fn smoke_follows_the_view_when_its_size_changes() {
+    let Some(g) = gpu() else { return };
+    let (mut rig, program) = smoke_rig(g);
+    // The picture at the sizes the view is shown at, non-square both ways.
+    for size in [[SIZE, SIZE], [96, 48], [40, 80], [SIZE, SIZE]] {
+        rig.renderer.set_shown_size(rig.view, size);
+        rig.queue(program, &[SbInstance::placed(Mat4::IDENTITY, 0, 2)])
+            .unwrap();
+        // A frame that renders at a stale size would fail validation here.
+        rig.frame();
+        assert!(rig.p().has_smoke());
+        assert_eq!(rig.renderer.output_size(rig.view), size);
+        let picture = rig.picture();
+        assert_eq!(picture.len(), (size[0] * size[1]) as usize);
+        // The opaque quad in front of the smoke shows unchanged.
+        let behind = at_clip(&picture, size, -0.5, 0.0);
+        assert!(
+            (behind[0] - 1.0).abs() < 0.01 && behind[1].abs() < 0.01,
+            "{size:?}: {behind:?}"
+        );
+        // The smoke alone: white at alpha 0.5 over black is 0.5 grey.
+        let clear = at_clip(&picture, size, 0.5, 0.0);
+        assert!(
+            clear[..3].iter().all(|v| (v - 0.5).abs() < 0.01),
+            "{size:?}: {clear:?}"
+        );
+        // Outside both, the background is untouched.
+        assert_eq!(at_clip(&picture, size, 0.0, 0.9)[..3], [0.0, 0.0, 0.0]);
+    }
 }
 
 #[test]
