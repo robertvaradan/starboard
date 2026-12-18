@@ -233,7 +233,7 @@ impl Speaker {
         let activity_target = if busy { 1.0 } else { 0.0 };
         let activity_rate = if busy { mix.rise } else { mix.fall };
         let scratch = std::mem::take(&mut self.scratch);
-        for (frame, &dry) in out.chunks_exact_mut(2).zip(&*scratch) {
+        for (frame, &dry) in out.as_chunks_mut::<2>().0.iter_mut().zip(&*scratch) {
             self.activity += (activity_target - self.activity) * activity_rate;
             self.left += (target_left - self.left) * mix.rise;
             self.right += (target_right - self.right) * mix.rise;
@@ -317,13 +317,21 @@ impl Sounds {
             let target_pitch = sound.target.pitch.max(0.05);
             let speaker = sound.target.bus == Bus::Speaker;
             busy |= speaker;
-            for (index, frame) in out.chunks_exact_mut(2).enumerate() {
+            for (index, frame) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 if !sound.looped && sound.position >= len {
                     sound.active = false;
                     break;
                 }
-                let left_rate = if target_left > sound.left { mix.rise } else { mix.fall };
-                let right_rate = if target_right > sound.right { mix.rise } else { mix.fall };
+                let left_rate = if target_left > sound.left {
+                    mix.rise
+                } else {
+                    mix.fall
+                };
+                let right_rate = if target_right > sound.right {
+                    mix.rise
+                } else {
+                    mix.fall
+                };
                 sound.left += (target_left - sound.left) * left_rate;
                 sound.right += (target_right - sound.right) * right_rate;
                 sound.pitch += (target_pitch - sound.pitch) * mix.glide;

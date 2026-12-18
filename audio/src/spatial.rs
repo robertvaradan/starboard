@@ -98,7 +98,10 @@ pub fn place(listener: &Listener, position: [f32; 3], falloff: &Falloff) -> Plac
     };
     // Right of the face; a sound at the head itself is in the middle.
     if distance < 1e-4 {
-        return Placement { gain, ..Placement::CENTRE };
+        return Placement {
+            gain,
+            ..Placement::CENTRE
+        };
     }
     let direction = offset.map(|v| v / distance);
     let right = cross(listener.forward, listener.up);

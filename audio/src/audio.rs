@@ -206,9 +206,7 @@ impl Audio {
             }
             return Handle::NONE;
         };
-        if !self.output.ready() && !self.cues[cue].looped
-            || matches!(self.output, Output::Silent)
-        {
+        if !self.output.ready() && !self.cues[cue].looped || matches!(self.output, Output::Silent) {
             return Handle::NONE;
         }
         self.sweep();
@@ -226,14 +224,13 @@ impl Audio {
             sent: SoundTarget::default(),
         };
         playing.sent = self.target(&playing);
-        self.output
-            .send(Command::Extension(SoundMessage::Start {
-                slot: slot as u16,
-                generation: playing.generation,
-                clip: ClipId(cue as u32),
-                looped: self.cues[cue].looped,
-                target: playing.sent,
-            }));
+        self.output.send(Command::Extension(SoundMessage::Start {
+            slot: slot as u16,
+            generation: playing.generation,
+            clip: ClipId(cue as u32),
+            looped: self.cues[cue].looped,
+            target: playing.sent,
+        }));
         self.slots[slot] = Some(playing);
         Handle {
             slot: slot as u16,
@@ -405,7 +402,10 @@ fn decode<B: AsRef<[u8]>>(
                 }
             },
             None => {
-                warnings.push(format!("{} not found: cue {} is silent", cue.file, cue.name));
+                warnings.push(format!(
+                    "{} not found: cue {} is silent",
+                    cue.file, cue.name
+                ));
                 None
             }
         };
@@ -480,7 +480,9 @@ mod tests {
     fn audio() -> Audio {
         let hiss = wav(1.0, |_, i| noise(i) * 0.5);
         let hum = wav(1.0, |t, _| (t * 100.0 * std::f32::consts::TAU).sin() * 0.5);
-        let blip = wav(0.1, |t, _| (t * 1_000.0 * std::f32::consts::TAU).sin() * 0.5);
+        let blip = wav(0.1, |t, _| {
+            (t * 1_000.0 * std::f32::consts::TAU).sin() * 0.5
+        });
         let files = move |name: &str| match name {
             "hiss.wav" => Some(hiss.clone()),
             "hum.wav" => Some(hum.clone()),
@@ -612,9 +614,17 @@ mod tests {
         a.set_pitch(h, 2.0);
         let high = render(&mut a, 0.5);
         // An octave up crosses zero twice as often.
-        let crossings = |x: &[f32]| x.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        let crossings = |x: &[f32]| {
+            x.windows(2)
+                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                .count()
+        };
         let left = channel(&high[24_000..], 0);
-        assert!((crossings(&left) as f32 / 0.25 - 400.0).abs() < 20.0, "{}", crossings(&left));
+        assert!(
+            (crossings(&left) as f32 / 0.25 - 400.0).abs() < 20.0,
+            "{}",
+            crossings(&left)
+        );
     }
 
     #[test]

@@ -352,7 +352,7 @@ impl<X: Extension> Mixer<X> {
         out.fill(0.0);
         let bank = &*self.bank;
         for voice in self.voices.iter_mut().filter(|v| v.active) {
-            for frame in out.chunks_exact_mut(2) {
+            for frame in out.as_chunks_mut::<2>().0.iter_mut() {
                 if voice.delay > 0 {
                     voice.delay -= 1;
                     continue;
@@ -424,7 +424,7 @@ impl<X: Extension> Mixer<X> {
                 voice.pitch = voice.target.pitch.max(0.1);
                 continue;
             }
-            for frame in out.chunks_exact_mut(2) {
+            for frame in out.as_chunks_mut::<2>().0.iter_mut() {
                 let left_rate = if target_left > voice.left {
                     self.rise
                 } else {
@@ -461,7 +461,7 @@ impl<X: Extension> Mixer<X> {
         );
         let lookahead = self.lookahead.len();
         let mut peak = self.peak;
-        for frame in out.chunks_exact_mut(2) {
+        for frame in out.as_chunks_mut::<2>().0.iter_mut() {
             self.gain_now += (self.gain - self.gain_now) * self.glide;
             let left = frame[0] * self.gain_now;
             let right = frame[1] * self.gain_now;
@@ -705,7 +705,11 @@ mod tests {
         let mut m = Mixer::new(bank(), RATE, &[], 0.5, Dc(0.0));
         m.apply(Command::Extension(0.4));
         let out = render(&mut m, 0.1);
-        assert!((out[out.len() - 1] - 0.2).abs() < 1e-4, "{}", out[out.len() - 1]);
+        assert!(
+            (out[out.len() - 1] - 0.2).abs() < 1e-4,
+            "{}",
+            out[out.len() - 1]
+        );
     }
 
     /// Spacesim's measure, so games compare like with like:

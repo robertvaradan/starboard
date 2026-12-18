@@ -62,7 +62,7 @@ impl<X: Extension> Queue<X> {
             let buffer = self.context.create_buffer(2, FRAMES, rate)?;
             self.mixer.borrow_mut().render(&mut self.stereo);
             for channel in 0..2 {
-                for (out, pair) in self.side.iter_mut().zip(self.stereo.chunks_exact(2)) {
+                for (out, pair) in self.side.iter_mut().zip(self.stereo.as_chunks::<2>().0) {
                     *out = pair[channel];
                 }
                 buffer.copy_to_channel(&self.side, channel as i32)?;

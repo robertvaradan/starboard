@@ -54,3 +54,5 @@ web-sys = { version = "0.3.107", features = [
 # The engine and its optional crates, which games depend on one by one.
 [workspace]
 members = [".", "audio"]
+# Every cargo command at the root, CI's too, covers the optional crates.
+default-members = [".", "audio"]

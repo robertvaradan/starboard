@@ -120,8 +120,10 @@ fn parse_wav(bytes: &[u8]) -> Result<Clip> {
             b"data" => {
                 let rate = rate.context("WAV data before format")?;
                 let samples: Box<[f32]> = body
-                    .chunks_exact(2)
-                    .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&s| i16::from_le_bytes(s) as f32 / 32768.0)
                     .collect();
                 ensure!(samples.len() > 1, "Empty WAV data");
                 return Ok(Clip { rate, samples });

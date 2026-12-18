@@ -48,15 +48,30 @@ impl<M: Send + 'static> Device<M> {
         let mixer = make(rate);
         let meter = Arc::new(Meter::default());
         let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => {
-                build::<f32, X>(&device, &config, mixer, inbox, meter.clone(), failure_sender)?
-            }
-            cpal::SampleFormat::I16 => {
-                build::<i16, X>(&device, &config, mixer, inbox, meter.clone(), failure_sender)?
-            }
-            cpal::SampleFormat::U16 => {
-                build::<u16, X>(&device, &config, mixer, inbox, meter.clone(), failure_sender)?
-            }
+            cpal::SampleFormat::F32 => build::<f32, X>(
+                &device,
+                &config,
+                mixer,
+                inbox,
+                meter.clone(),
+                failure_sender,
+            )?,
+            cpal::SampleFormat::I16 => build::<i16, X>(
+                &device,
+                &config,
+                mixer,
+                inbox,
+                meter.clone(),
+                failure_sender,
+            )?,
+            cpal::SampleFormat::U16 => build::<u16, X>(
+                &device,
+                &config,
+                mixer,
+                inbox,
+                meter.clone(),
+                failure_sender,
+            )?,
             other => anyhow::bail!("Unsupported output sample format: {other:?}"),
         };
         stream.play().context("Start sound output stream")?;
@@ -106,7 +121,7 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>, X: Extension>(
     let channels = config.channels as usize;
     // Grown only if the device asks for a larger buffer than any before.
     let mut stereo = vec![0.0_f32; 4096 * 2];
-    Ok(device
+    device
         .build_output_stream(
             config,
             move |buffer: &mut [T], _| {
@@ -124,7 +139,7 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>, X: Extension>(
                 meter
                     .peak
                     .fetch_max(mixer.take_peak().to_bits(), Ordering::Relaxed);
-                for (frame, lr) in buffer.chunks_mut(channels).zip(stereo.chunks_exact(2)) {
+                for (frame, lr) in buffer.chunks_mut(channels).zip(stereo.as_chunks::<2>().0) {
                     match frame {
                         [mono] => *mono = T::from_sample((lr[0] + lr[1]) * 0.5),
                         [left, right, rest @ ..] => {
@@ -145,5 +160,5 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>, X: Extension>(
             },
             None,
         )
-        .context("Create sound output stream")?)
+        .context("Create sound output stream")
 }
