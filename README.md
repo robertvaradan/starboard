@@ -2,8 +2,11 @@
 
 The game-agnostic layer under a [wgpu](https://wgpu.rs) + [egui](https://egui.rs)
 game, so the same code runs in a native window and on a web page (WebGPU, one
-thread). It holds no rendering, physics or game rules: only the parts every
-game on this stack needs to start, save and be driven by tools.
+thread). It holds no physics or game rules: only the parts every game on this
+stack needs to start, save and be driven by tools. Shared rendering
+(`starboard-render`, `starboard-particles`) is in development on the
+[`render-api-stubs`](https://github.com/robertvaradan/starboard/tree/render-api-stubs)
+branch.
 
 | Module | Natively | In the browser |
 | --- | --- | --- |
