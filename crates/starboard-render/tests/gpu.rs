@@ -20,12 +20,20 @@ struct Gpu {
 }
 
 fn gpu() -> Option<Gpu> {
+    gpu_with(wgpu::Features::empty())
+}
+
+/// A device with these features, or None where the machine lacks them.
+fn gpu_with(features: wgpu::Features) -> Option<Gpu> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .ok()?;
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        ..Default::default()
+    }))
+    .ok()?;
     let egui = egui_wgpu::Renderer::new(
         &device,
         wgpu::TextureFormat::Rgba8Unorm,
@@ -1188,4 +1196,77 @@ fn a_view_is_captured_to_png_and_its_egui_texture_follows_resizes() {
     assert_eq!(renderer.texture_id(view), Some(id));
     assert_eq!(renderer.output_size(view), [9, 5]);
     assert_eq!(renderer.capture_rgba8(view).unwrap().len(), 9 * 5 * 4);
+}
+
+#[test]
+fn gpu_timing_is_off_by_default_and_without_the_feature_writes_nothing() {
+    // No TIMESTAMP_QUERY on this device: any timestamp write would be a
+    // validation error, so a clean error scope proves none was made.
+    let mut gpu = gpu_or_skip!();
+    assert!(
+        !gpu.device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+    );
+    gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let view = renderer
+        .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+        .unwrap();
+    renderer.set_shown_size(view, [4, 4]);
+    // Off by default.
+    render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+    // Asked for, the device cannot: it says so and quietly times nothing.
+    assert!(!renderer.set_gpu_timer(4, 1));
+    for frame in 2..5 {
+        renderer
+            .render(&input(frame), &[frame_for(view)], &mut gpu.egui)
+            .unwrap();
+    }
+    assert_eq!(renderer.view_gpu_ms(view), None);
+    assert!(pollster::block_on(gpu.device.pop_error_scope()).is_none());
+}
+
+fn frame_for(view: ViewId) -> ViewFrame {
+    frame(view, [0.0; 4])
+}
+
+#[test]
+fn views_are_timed_every_nth_frame() {
+    let Some(mut gpu) = gpu_with(wgpu::Features::TIMESTAMP_QUERY) else {
+        eprintln!("skipped: no GPU adapter with timestamp queries");
+        return;
+    };
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let views = [8u32, 16].map(|side| {
+        let view = renderer
+            .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+            .unwrap();
+        renderer.set_shown_size(view, [side, side]);
+        view
+    });
+    let both = views.map(frame_for);
+    assert!(renderer.set_gpu_timer(2, 3));
+    // Frames 1 and 2 are off the schedule: nothing measured.
+    for n in 1..3 {
+        renderer.render(&input(n), &both, &mut gpu.egui).unwrap();
+    }
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    renderer.render(&input(3), &both, &mut gpu.egui).unwrap();
+    assert!(views.iter().all(|v| renderer.view_gpu_ms(*v).is_none()));
+    // Frame 3 was measured; its reading shows at the next render once the
+    // GPU is done.
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    renderer.render(&input(4), &both, &mut gpu.egui).unwrap();
+    for view in views {
+        let ms = renderer.view_gpu_ms(view).expect("a reading");
+        assert!(ms.is_finite() && ms >= 0.0, "{ms}");
+    }
+    // Turning it off forgets the readings and stops measuring.
+    assert!(!renderer.set_gpu_timer(0, 1));
+    assert!(views.iter().all(|v| renderer.view_gpu_ms(*v).is_none()));
 }

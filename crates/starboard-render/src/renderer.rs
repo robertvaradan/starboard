@@ -101,6 +101,22 @@ pub(crate) struct ViewState {
     post: PostChain,
     camera: ViewCamera,
     input: FrameInput,
+    /// The latest GPU time of the view, milliseconds.
+    gpu_ms: Option<f32>,
+}
+
+/// Opt-in GPU timing of every view in a render call.
+struct Timing {
+    timer: starboard::gpu_timer::GpuTimer,
+    /// Timestamps the timer holds, two per view.
+    capacity: u32,
+    /// Measure frames whose number is a multiple of this.
+    every: u64,
+    /// Views (and their timestamp pair) of the frame whose reading is in
+    /// flight.
+    pending: Vec<(ViewId, u32)>,
+    /// The ticks last attributed, to notice a new reading.
+    seen: Vec<u64>,
 }
 
 /// Owns the views; the game owns the device and queue (from eframe).
@@ -109,6 +125,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     views: Vec<Option<ViewState>>,
     next_feature: u32,
+    timing: Option<Timing>,
 }
 
 fn texture_2d(
@@ -467,6 +484,7 @@ impl Renderer {
             queue: queue.clone(),
             views: Vec::new(),
             next_feature: 0,
+            timing: None,
         }
     }
 
@@ -577,6 +595,7 @@ impl Renderer {
                 time: 0.0,
                 frame: 0,
             },
+            gpu_ms: None,
             settings,
         };
         if state.slot_entries.is_empty() {
@@ -681,26 +700,96 @@ impl Renderer {
         state.lighting_dirty = true;
     }
 
-    /// Draws the given views in order into one encoder and submits once.
+    /// Times each view on the GPU, every `every`th frame (frames whose
+    /// [`FrameInput::frame`] is a multiple of it), for up to `max_views`
+    /// views of a render call; `max_views` 0 turns it off, which is how a
+    /// renderer starts. Returns whether timing is on: it is not where the
+    /// device lacks `Features::TIMESTAMP_QUERY` (ask for it in the device
+    /// setup; browsers offer it in Chrome), and then nothing is written or
+    /// paid.
     ///
-    /// Optional GPU timing around the submission is not wired in yet.
+    /// A view's time spans everything its frame encodes: the features' own
+    /// passes at Shadow and Compute, the scene passes, the copy, `Resolved`
+    /// and every post step. Two empty compute passes, one first and one last
+    /// in the view's work, write the timestamps, so no feature or step has to
+    /// take a slot. The frame number must differ from call to call. Read the
+    /// result with [`Self::view_gpu_ms`]. It arrives a few frames late, by a
+    /// mapped buffer that is never waited for (natively the device needs
+    /// polling, as eframe's renderer does every frame); at most one
+    /// reading is in flight.
+    pub fn set_gpu_timer(&mut self, max_views: u32, every: u64) -> bool {
+        use starboard::gpu_timer::GpuTimer;
+        self.timing = (max_views > 0 && every > 0)
+            .then(|| GpuTimer::with_timestamps(&self.device, &self.queue, max_views * 2))
+            .flatten()
+            .map(|timer| Timing {
+                timer,
+                capacity: max_views * 2,
+                every,
+                pending: Vec::new(),
+                seen: Vec::new(),
+            });
+        for state in self.views.iter_mut().flatten() {
+            state.gpu_ms = None;
+        }
+        self.timing.is_some()
+    }
+
+    /// The view's GPU time in milliseconds from the latest reading that
+    /// arrived; `None` until one has, and always without
+    /// [`Self::set_gpu_timer`].
+    pub fn view_gpu_ms(&self, view: ViewId) -> Option<f32> {
+        self.state(view).gpu_ms
+    }
+
+    /// Draws the given views in order into one encoder and submits once.
+    /// Timing is described at [`Self::set_gpu_timer`].
     pub fn render(
         &mut self,
         input: &FrameInput,
         views: &[ViewFrame],
         egui: &mut egui_wgpu::Renderer,
     ) -> Result<()> {
+        if let Some(timing) = &mut self.timing {
+            timing.timer.begin_sampled(input.frame, timing.every);
+            // A reading that arrived belongs to the frame that was measured.
+            if timing.timer.last_ticks() != timing.seen.as_slice() {
+                timing.seen = timing.timer.last_ticks().to_vec();
+                for &(view, pair) in &timing.pending {
+                    if let Some(state) =
+                        self.views.get_mut(view.0 as usize).and_then(Option::as_mut)
+                    {
+                        state.gpu_ms = timing.timer.span_ms(&[[pair * 2, pair * 2 + 1]]);
+                    }
+                }
+                timing.pending.clear();
+            }
+            if timing.timer.measuring() {
+                timing.pending.clear();
+            }
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("starboard frame"),
             });
-        for frame in views {
+        for (i, frame) in views.iter().enumerate() {
             let state = self
                 .views
                 .get_mut(frame.view.0 as usize)
                 .and_then(Option::as_mut)
                 .context("Rendering a view that was removed")?;
+            let pair = self
+                .timing
+                .as_mut()
+                .filter(|t| t.timer.measuring() && (i as u32 + 1) * 2 <= t.capacity)
+                .map(|t| {
+                    t.pending.push((frame.view, i as u32));
+                    (&t.timer, i as u32 * 2)
+                });
+            if let Some((timer, first)) = pair {
+                stamp(&mut encoder, timer, Some(first), None);
+            }
             render_view(
                 &self.device,
                 &self.queue,
@@ -710,8 +799,17 @@ impl Renderer {
                 &mut encoder,
                 egui,
             )?;
+            if let Some((timer, first)) = pair {
+                stamp(&mut encoder, timer, None, Some(first + 1));
+            }
+        }
+        if let Some(timing) = &self.timing {
+            timing.timer.end(&mut encoder);
         }
         self.queue.submit([encoder.finish()]);
+        if let Some(timing) = &mut self.timing {
+            timing.timer.submitted();
+        }
         Ok(())
     }
 
@@ -771,6 +869,19 @@ impl Renderer {
     pub fn output_view(&self, view: ViewId) -> &wgpu::TextureView {
         &self.state(view).output.view
     }
+}
+
+/// An empty compute pass that writes a timestamp when it begins or ends.
+fn stamp(
+    encoder: &mut wgpu::CommandEncoder,
+    timer: &starboard::gpu_timer::GpuTimer,
+    begin: Option<u32>,
+    end: Option<u32>,
+) {
+    drop(encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("starboard timestamp"),
+        timestamp_writes: timer.compute_writes_at(begin, end),
+    }));
 }
 
 fn render_view(
