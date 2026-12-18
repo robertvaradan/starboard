@@ -1,0 +1,2 @@
+# Shell scripts run under bash, which rejects carriage returns.
+*.sh text eol=lf
