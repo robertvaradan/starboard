@@ -1,0 +1,874 @@
+//! Headless GPU checks of the base through a real render core view:
+//! compute programs, instance and state indexing, trajectories, hard-edged
+//! depth-tested draws, fog through `sb_fog`, and smoke in the post chain.
+//! Each test skips (with a note) when the machine has no adapter, so CI
+//! without a GPU stays green.
+use super::*;
+use eframe::egui_wgpu;
+use glam::{Mat4, Vec3};
+use starboard_render::wgsl::{HookSource, Hooks};
+use starboard_render::{
+    FeatureId, FrameInput, GameSlots, Output, Renderer, Stage, ViewCamera, ViewFrame, ViewId,
+    ViewSettings,
+};
+use wgpu::util::DeviceExt as _;
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    egui: egui_wgpu::Renderer,
+}
+
+/// A device with the default (WebGPU) limits, a hardware adapter if there
+/// is one, else a software one.
+fn gpu() -> Option<Gpu> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    for fallback in [false, true] {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::default(),
+                force_fallback_adapter: fallback,
+                compatible_surface: None,
+            }))
+        else {
+            continue;
+        };
+        if let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("particle tests"),
+                required_limits: wgpu::Limits::default(),
+                ..Default::default()
+            }))
+        {
+            eprintln!("particle GPU tests on {}", adapter.get_info().name);
+            let egui = egui_wgpu::Renderer::new(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                egui_wgpu::RendererOptions::default(),
+            );
+            return Some(Gpu {
+                device,
+                queue,
+                egui,
+            });
+        }
+    }
+    eprintln!("no GPU adapter: skipping a particle GPU test");
+    None
+}
+
+/// One core view with a [`Particles`] feature on it.
+struct Rig {
+    g: Gpu,
+    renderer: Renderer,
+    view: ViewId,
+    id: FeatureId,
+    frames: u64,
+}
+
+const SIZE: u32 = 64;
+
+fn view_settings(store_depth: bool) -> ViewSettings {
+    ViewSettings {
+        output_format: wgpu::TextureFormat::Rgba16Float,
+        output: Output::Texture,
+        store_depth,
+        ..Default::default()
+    }
+}
+
+impl Rig {
+    fn new(g: Gpu, settings: ViewSettings, hooks: Hooks, config: Config) -> Self {
+        let mut g = g;
+        let mut renderer = Renderer::new(&g.device, &g.queue);
+        let view = renderer
+            .create_view(settings.clone(), GameSlots::default(), &mut g.egui)
+            .unwrap();
+        renderer.set_shown_size(view, [SIZE, SIZE]);
+        let particles = Particles::for_view(
+            &ViewSetup {
+                device: &g.device,
+                frame_layout: renderer.frame_layout(view),
+                settings: &settings,
+                game_slots: &GameSlots::default(),
+                hooks: &hooks,
+            },
+            config,
+            ParticleSlots::default(),
+            ParticleHooks::default(),
+        )
+        .unwrap();
+        let id = renderer.add_feature(view, Box::new(particles), 0);
+        Self {
+            g,
+            renderer,
+            view,
+            id,
+            frames: 0,
+        }
+    }
+
+    fn plain(g: Gpu, config: Config) -> Self {
+        Self::new(g, view_settings(false), Hooks::default(), config)
+    }
+
+    fn p(&mut self) -> &mut Particles {
+        self.renderer.feature_mut::<Particles>(self.id).unwrap()
+    }
+
+    fn queue(&mut self, program: ProgramId, instances: &[SbInstance]) -> anyhow::Result<()> {
+        let queue = self.g.queue.clone();
+        self.p().queue_instances(&queue, program, instances)
+    }
+
+    /// Runs one frame of the view (compute, scene, post) and waits for it.
+    fn frame(&mut self) {
+        self.frames += 1;
+        self.renderer
+            .render(
+                &FrameInput {
+                    time: 0.0,
+                    frame: self.frames,
+                },
+                &[ViewFrame {
+                    view: self.view,
+                    camera: ViewCamera {
+                        view: Mat4::IDENTITY,
+                        projection: Mat4::IDENTITY,
+                        eye: Vec3::ZERO,
+                    },
+                    clear: wgpu::Color::BLACK,
+                }],
+                &mut self.g.egui,
+            )
+            .unwrap();
+        self.g
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("GPU finished");
+    }
+
+    fn states(&mut self, first: u32, count: u32) -> Vec<f32> {
+        floats(&self.state_bytes(first, count))
+    }
+
+    fn state_bytes(&mut self, first: u32, count: u32) -> Vec<u8> {
+        let buffer = self.p().states().clone();
+        read_buffer(
+            &self.g,
+            &buffer,
+            u64::from(first) * STATE_BYTES,
+            u64::from(count) * STATE_BYTES,
+        )
+    }
+
+    /// The view's picture, one `[r, g, b, a]` per pixel.
+    fn picture(&self) -> Vec<[f32; 4]> {
+        read_f16(&self.g, self.renderer.output(self.view))
+    }
+}
+
+fn read_buffer(g: &Gpu, buffer: &wgpu::Buffer, offset: u64, size: u64) -> Vec<u8> {
+    let staging = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = g.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(buffer, offset, &staging, 0, size);
+    g.queue.submit([encoder.finish()]);
+    staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    g.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("GPU finished");
+    staging.slice(..).get_mapped_range().to_vec()
+}
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
+}
+
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let mantissa = f32::from(bits & 0x3ff);
+    match exponent {
+        0 => sign * mantissa * 2f32.powi(-24),
+        31 => sign * f32::INFINITY,
+        _ => sign * (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
+    }
+}
+
+/// Every pixel of an Rgba16Float texture, rows tightly packed.
+fn read_f16(g: &Gpu, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
+    assert_eq!(texture.format(), wgpu::TextureFormat::Rgba16Float);
+    let (w, h) = (texture.width(), texture.height());
+    let row = (w * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("texture readback"),
+        size: u64::from(row * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = g.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    g.queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    g.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("GPU finished");
+    let mapped = buffer.slice(..).get_mapped_range();
+    mapped
+        .chunks_exact(row as usize)
+        .flat_map(|line| line[..(w * 8) as usize].as_chunks::<8>().0)
+        .map(|p| {
+            let c = |i: usize| half_to_f32(u16::from_le_bytes([p[i * 2], p[i * 2 + 1]]));
+            [c(0), c(1), c(2), c(3)]
+        })
+        .collect()
+}
+
+fn recipe(name: &str, wgsl: &str) -> Recipe {
+    Recipe {
+        name: name.into(),
+        wgsl: wgsl.into(),
+    }
+}
+
+// ----- Indexing, instances, order -----
+
+const RAMP: &str = "
+fn ramp_update(i: SbInstance, local: u32, slot: u32) {
+    let age = i.time.x;
+    let place = mat4x4(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0),
+        vec4(age * 0.5 + f32(local), f32(slot), i.motion.w, 1.0));
+    sb_write(slot, i.transform * place, vec4(i.time.y, f32(local), age * 4.0, 1.0),
+        vec4(i.params[0].x, i.params[1].w, f32(slot), f32(SB_SLOTS_PER_INSTANCE)));
+}";
+const GONE: &str = "fn gone_update(i: SbInstance, local: u32, slot: u32) { sb_hide(slot); }";
+const COPY: &str = "
+fn copy_update(i: SbInstance, local: u32, slot: u32) {
+    let source = u32(i.params[0].x);
+    sb_write(slot, sb_particles[source].transform, sb_particles[source].color * 2.0, sb_particles[source].params);
+}";
+
+/// The state the RAMP and GONE recipes must write, in plain arithmetic.
+/// Every value is a small dyadic rational, so the sums are exact whatever
+/// order or fusing the GPU uses.
+fn expected_ramp(instance: &SbInstance, local: u32) -> [f32; 24] {
+    let age = instance.time[0];
+    let slot = (instance.slots[0] + local) as f32;
+    let mut out = [0.0f32; 24];
+    if local < 3 {
+        let t = Mat4::from_cols_array_2d(&instance.transform)
+            * Mat4::from_translation(Vec3::new(
+                age * 0.5 + local as f32,
+                slot,
+                instance.motion[3],
+            ));
+        out[..16].copy_from_slice(&t.to_cols_array());
+        out[16..20].copy_from_slice(&[instance.time[1], local as f32, age * 4.0, 1.0]);
+        out[20..24].copy_from_slice(&[instance.params[0][0], instance.params[1][3], slot, 5.0]);
+    } else {
+        out[..16].copy_from_slice(&Mat4::IDENTITY.to_cols_array());
+    }
+    out
+}
+
+fn ramp_instance(first: u32, used: u32, age: f32, kind: f32, shift: f32) -> SbInstance {
+    SbInstance {
+        transform: Mat4::from_translation(Vec3::new(shift, 0.25, -2.0)).to_cols_array_2d(),
+        time: [age, kind, 0.0, 0.0],
+        motion: [0.0, 0.0, 0.0, 0.5],
+        slots: [first, used, 0, 0],
+        params: [[3.0 + shift, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 7.0 + kind]],
+    }
+}
+
+#[test]
+fn slots_follow_the_instances_and_seeks_replay_exactly() {
+    let Some(g) = gpu() else { return };
+    let mut rig = Rig::plain(g, Config::new(512));
+    let particles = rig.p();
+    let mut layout = Layout::default();
+    layout.add("ramp", 3);
+    layout.add("gone", 2);
+    let program = particles
+        .add_program(&layout, &[recipe("ramp", RAMP), recipe("gone", GONE)])
+        .unwrap();
+    // The echo program reads what the first wrote, in the same frame.
+    let mut echo_layout = Layout::default();
+    echo_layout.add("copy", 1);
+    let echo = particles
+        .add_program(&echo_layout, &[recipe("copy", COPY)])
+        .unwrap();
+    let a = particles.allocate_slots(5).unwrap();
+    let b = particles.allocate_slots(5).unwrap();
+    let c = particles.allocate_slots(5).unwrap();
+    let echo_slot = particles.allocate_slots(1).unwrap().start;
+    assert_eq!((a.start, b.start, c.start), (0, 5, 10));
+
+    let mut first_run: Option<Vec<u8>> = None;
+    for age in [0.0f32, 0.25, 1.5, 0.75, 0.0] {
+        let instances = [
+            ramp_instance(a.start, 5, age, 1.0, 0.5),
+            ramp_instance(b.start, 5, age * 2.0, 2.0, -1.0),
+            // Uses 3 of the layout's 5 slots: the last two must stay untouched.
+            ramp_instance(c.start, 3, age, 3.0, 2.0),
+        ];
+        rig.queue(program, &instances).unwrap();
+        let mut echo_instance = SbInstance::placed(Mat4::IDENTITY, echo_slot, 1);
+        echo_instance.params[0][0] = (a.start + 1) as f32;
+        rig.queue(echo, &[echo_instance]).unwrap();
+        rig.frame();
+        let got = rig.states(0, 16);
+        for (index, instance) in instances.iter().enumerate() {
+            for local in 0..5u32 {
+                let slot = instance.slots[0] + local;
+                let range = slot as usize * 24..slot as usize * 24 + 24;
+                if local >= instance.slots[1] {
+                    // Not this instance's slot: nothing may have been written.
+                    assert!(
+                        got[range].iter().all(|&v| v == 0.0),
+                        "instance {index} stomped slot {slot}"
+                    );
+                    continue;
+                }
+                let want = expected_ramp(instance, local);
+                assert_eq!(
+                    &got[range],
+                    &want[..],
+                    "age {age} instance {index} local {local}"
+                );
+            }
+        }
+        // The echo ran after the program and saw its writes (colour doubled).
+        let echoed = rig.states(echo_slot, 1);
+        let source = &got[(a.start as usize + 1) * 24..(a.start as usize + 2) * 24];
+        assert_eq!(&echoed[..16], &source[..16]);
+        let doubled: Vec<f32> = source[16..20].iter().map(|v| v * 2.0).collect();
+        assert_eq!(&echoed[16..20], &doubled[..]);
+        // Every state is a function of the age alone, however it was reached.
+        let bytes = rig.state_bytes(0, 15);
+        if age == 0.0 {
+            match &first_run {
+                None => first_run = Some(bytes),
+                Some(first) => assert_eq!(
+                    &bytes, first,
+                    "seeking back to age 0 must replay the same bytes"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn queue_rejects_bad_instances_and_frames_reset() {
+    let Some(g) = gpu() else { return };
+    let mut config = Config::new(64);
+    config.max_instances = 4;
+    config.max_dispatches = 2;
+    let mut rig = Rig::plain(g, config);
+    let mut layout = Layout::default();
+    layout.add("ramp", 3);
+    layout.add("gone", 2);
+    let program = rig
+        .p()
+        .add_program(&layout, &[recipe("ramp", RAMP), recipe("gone", GONE)])
+        .unwrap();
+    let ok = ramp_instance(0, 5, 0.0, 1.0, 0.0);
+    assert!(
+        rig.queue(program, &[ramp_instance(60, 5, 0.0, 1.0, 0.0)])
+            .is_err(),
+        "past the buffer"
+    );
+    assert!(
+        rig.queue(program, &[ramp_instance(0, 6, 0.0, 1.0, 0.0)])
+            .is_err(),
+        "more slots than the layout"
+    );
+    assert!(
+        rig.queue(program, &[ramp_instance(0, 0, 0.0, 1.0, 0.0)])
+            .is_err(),
+        "no slots"
+    );
+    assert!(rig.queue(ProgramId(9), &[ok]).is_err(), "unknown program");
+    assert!(
+        rig.queue(program, &[ok; 5]).is_err(),
+        "over the frame's instances"
+    );
+    rig.queue(program, &[ok; 2]).unwrap();
+    rig.queue(program, &[ok; 2]).unwrap();
+    assert!(
+        rig.queue(program, &[ok]).is_err(),
+        "over the frame's instances"
+    );
+    rig.frame();
+    // A new frame starts empty.
+    rig.queue(program, &[ok; 4]).unwrap();
+    rig.frame();
+    // Nothing queued: nothing recorded.
+    rig.frame();
+    // An empty queue call is a no-op.
+    rig.queue(program, &[]).unwrap();
+    assert!(
+        rig.p()
+            .add_program(
+                &layout,
+                &[
+                    recipe("ramp", "fn ramp_update(i: SbInstance) {}"),
+                    recipe("gone", GONE)
+                ]
+            )
+            .is_err()
+    );
+}
+
+// ----- Trajectories -----
+
+const FLY: &str = "
+fn fly_update(i: SbInstance, local: u32, slot: u32) {
+    let n = f32(local);
+    let p0 = vec3(n * 0.25, 4.0 + f32(local % 3u), -n * 0.5);
+    let v0 = vec3(1.0 + f32(local % 4u) * 0.5, 2.0 + f32(local % 5u), f32(local % 2u) - 0.5);
+    let drag = 0.25 + f32(local % 5u) * 0.25;
+    let restitution = 0.25 + f32(local % 3u) * 0.125;
+    let ground = select(SB_NO_GROUND, i.motion.w, i.time.z > 0.0);
+    let f = sb_flight(p0, v0, drag, restitution, ground, i.time.x);
+    sb_write(slot, mat4x4(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0),
+        vec4(f.p, 1.0)), vec4(f.landed, 0.0, 0.0, 1.0), vec4(0.0));
+}";
+
+fn fly_inputs(local: u32) -> (Vec3, Vec3, f32, f32) {
+    let n = local as f32;
+    (
+        Vec3::new(n * 0.25, 4.0 + (local % 3) as f32, -n * 0.5),
+        Vec3::new(
+            1.0 + (local % 4) as f32 * 0.5,
+            2.0 + (local % 5) as f32,
+            (local % 2) as f32 - 0.5,
+        ),
+        0.25 + (local % 5) as f32 * 0.25,
+        0.25 + (local % 3) as f32 * 0.125,
+    )
+}
+
+#[test]
+fn trajectories_match_the_cpu_and_replay_bit_for_bit() {
+    let Some(g) = gpu() else { return };
+    let mut rig = Rig::plain(g, Config::new(256));
+    let particles = rig.p();
+    let mut layout = Layout::default();
+    layout.add("fly", 24);
+    let program = particles
+        .add_program(&layout, &[recipe("fly", FLY)])
+        .unwrap();
+    let grounded = particles.allocate_slots(24).unwrap();
+    let free = particles.allocate_slots(24).unwrap();
+    let ground = 0.5f32;
+    let ages = [0.0f32, 0.3, 1.0, 1.7, 2.5, 4.0, 9.0, 1.0, 0.3, 0.0];
+    let mut by_age: Vec<(f32, Vec<u8>)> = Vec::new();
+    let (mut compared, mut skipped, mut resting, mut bouncing) = (0, 0, 0, 0);
+    for age in ages {
+        let make = |first: u32, flag: f32| SbInstance {
+            time: [age, 0.0, flag, 0.0],
+            motion: [0.0, 0.0, 0.0, ground],
+            ..SbInstance::placed(Mat4::IDENTITY, first, 24)
+        };
+        rig.queue(program, &[make(grounded.start, 1.0), make(free.start, 0.0)])
+            .unwrap();
+        rig.frame();
+        let bytes = rig.state_bytes(0, 48);
+        match by_age.iter().find(|(a, _)| *a == age) {
+            Some((_, first)) => {
+                assert_eq!(&bytes, first, "age {age} replayed differently after a seek")
+            }
+            None => by_age.push((age, bytes.clone())),
+        }
+        let got = floats(&bytes);
+        for (first, is_grounded) in [(grounded.start, true), (free.start, false)] {
+            for local in 0..24u32 {
+                let (p0, v0, drag, restitution) = fly_inputs(local);
+                let ground_arg = if is_grounded {
+                    ground
+                } else {
+                    reference::NO_GROUND
+                };
+                let at = |t: f32| reference::flight(p0, v0, drag, restitution, ground_arg, t);
+                // Skip ages within 10 ms of a switch between phases: the CPU's
+                // `exp` and the GPU's may land on either side.
+                let (before, after) = (at(age - 0.01), at(age + 0.01));
+                if (before.landed >= 0.0) != (after.landed >= 0.0)
+                    || (before.landed == -1.0) != (after.landed == -1.0)
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let want = at(age);
+                let slot = (first + local) as usize;
+                let p = Vec3::new(
+                    got[slot * 24 + 12],
+                    got[slot * 24 + 13],
+                    got[slot * 24 + 14],
+                );
+                let landed = got[slot * 24 + 16];
+                let tolerance = 2e-3 * (1.0 + want.p.length());
+                assert!(
+                    (p - want.p).length() <= tolerance,
+                    "age {age} grounded {is_grounded} local {local}: gpu {p} cpu {}",
+                    want.p
+                );
+                assert_eq!(
+                    landed >= 0.0,
+                    want.landed >= 0.0,
+                    "age {age} local {local} landed {landed} vs {}",
+                    want.landed
+                );
+                if want.landed >= 0.0 {
+                    assert!(
+                        (landed - want.landed).abs() <= 2e-3 * (1.0 + want.landed),
+                        "age {age} local {local}"
+                    );
+                    assert_eq!(p.y, ground, "rest is exactly on the plane");
+                    resting += 1;
+                } else if is_grounded && want.p.y <= ground + 0.01 {
+                    bouncing += 1;
+                }
+                assert!(!is_grounded || p.y >= ground, "never below the plane");
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 300, "compared {compared}, skipped {skipped}");
+    assert!(resting > 20, "no particle came to rest ({resting})");
+    let _ = bouncing;
+}
+
+// ----- Draws -----
+
+const QUAD: &str = "
+fn quad_update(i: SbInstance, local: u32, slot: u32) {
+    var center = vec2(-0.5, 0.0); var z = 0.5; var color = vec4(1.0, 0.0, 0.0, 1.0);
+    if local == 1u { z = 0.8; color = vec4(0.0, 0.0, 1.0, 0.5); }
+    if local == 2u { center = vec2(0.5, 0.0); z = 0.3; color = vec4(0.0, 0.0, 1.0, 0.5); }
+    sb_write(slot, mat4x4(vec4(0.4, 0.0, 0.0, 0.0), vec4(0.0, 0.4, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0),
+        vec4(center, z, 1.0)), color, vec4(0.0));
+}";
+
+const DRAW: &str = "
+struct Vertex { @location(0) position: vec3<f32> };
+struct Out { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(flat) color: vec4<f32>, @location(1) world: vec3<f32> };
+@vertex fn vs_quad(v: Vertex, @builtin(instance_index) i: u32) -> Out {
+    var o: Out; let s = sb_draw_state(i);
+    if !sb_draw_valid(i) || s.color.a <= 0.0 { o.clip = vec4(2.0, 2.0, 2.0, 1.0); return o; }
+    let world = s.transform * vec4(v.position, 1.0);
+    o.clip = sb_frame.view_projection * world; o.color = s.color; o.world = world.xyz;
+    return o;
+}
+@fragment fn fs_quad(v: Out) -> @location(0) vec4<f32> {
+    return vec4(sb_fog(v.color.rgb, v.world, SB_PARTICLE), v.color.a);
+}";
+
+const SMOKE_DRAW: &str = "
+struct Vertex { @location(0) position: vec3<f32> };
+struct Out { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(flat) color: vec4<f32>, @location(1) world: vec3<f32> };
+struct SmokeOut { @location(0) accumulation: vec4<f32>, @location(1) reveal: vec4<f32> };
+@vertex fn vs_puff(v: Vertex, @builtin(instance_index) i: u32) -> Out {
+    var o: Out; let s = sb_draw_state(i);
+    let world = s.transform * vec4(v.position, 1.0);
+    o.clip = sb_frame.view_projection * world; o.color = s.color; o.world = world.xyz;
+    return o;
+}
+@fragment fn fs_puff(v: Out) -> SmokeOut {
+    var o: SmokeOut;
+    let color = sb_fog(v.color.rgb, v.world, SB_PARTICLE);
+    o.accumulation = vec4(color * v.color.a, v.color.a);
+    o.reveal = vec4(v.color.a);
+    return o;
+}";
+
+const ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
+
+fn quad_mesh(device: &wgpu::Device) -> Mesh {
+    let vertices: [[f32; 3]; 4] = [
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+    Mesh {
+        vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("quad"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        }),
+        indices: Some((
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("quad indices"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            wgpu::IndexFormat::Uint16,
+        )),
+        count: 6,
+    }
+}
+
+fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: 12,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRIBUTES,
+    }
+}
+
+fn pixel(picture: &[[f32; 4]], x: u32, y: u32) -> [f32; 4] {
+    picture[(y * SIZE + x) as usize]
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 0.01
+}
+
+#[test]
+fn draws_are_hard_edged_depth_tested_and_fogged_through_sb_fog() {
+    let Some(g) = gpu() else { return };
+    // The game's own fog through the core's `sb_fog` hook: linear in
+    // distance from the eye (the origin), fully green at 2 units.
+    let hooks = Hooks {
+        fog: Some(HookSource::Game(
+            "fn sb_fog(color: vec3<f32>, world: vec3<f32>, kind: u32) -> vec3<f32> {
+                 let f = clamp(length(world) / 2.0, 0.0, 1.0);
+                 return mix(color, vec3(0.0, 1.0, 0.0), f);
+             }"
+            .into(),
+        )),
+        ..Hooks::default()
+    };
+    let mut rig = Rig::new(g, view_settings(false), hooks, Config::new(64));
+    let mut layout = Layout::default();
+    layout.add("quad", 3);
+    let program = rig
+        .p()
+        .add_program(&layout, &[recipe("quad", QUAD)])
+        .unwrap();
+    // Opaque: the left quad. Additive: a blue one behind it and one in front on the right.
+    let mesh = quad_mesh(&rig.g.device);
+    rig.p()
+        .add_draw(
+            program,
+            DrawRecipe::new(
+                "quad",
+                vec![vertex_layout()],
+                DRAW,
+                Blend::Opaque,
+                Stage::Opaque,
+                0..1,
+            ),
+            mesh,
+        )
+        .unwrap();
+    let mut additive = DrawRecipe::new(
+        "quad",
+        vec![vertex_layout()],
+        DRAW,
+        Blend::Additive,
+        Stage::Transparent,
+        1..3,
+    );
+    additive.cull = None;
+    let mesh = quad_mesh(&rig.g.device);
+    rig.p().add_draw(program, additive, mesh).unwrap();
+    rig.queue(program, &[SbInstance::placed(Mat4::IDENTITY, 0, 3)])
+        .unwrap();
+    rig.frame();
+    let picture = rig.picture();
+
+    // What `sb_fog` makes of each colour at each pixel.
+    let fogged = |rgb: Vec3, px: u32, py: u32, z: f32| {
+        let world = Vec3::new(
+            (px as f32 + 0.5) / 32.0 - 1.0,
+            1.0 - (py as f32 + 0.5) / 32.0,
+            z,
+        );
+        let f = (world.length() / 2.0).clamp(0.0, 1.0);
+        rgb.lerp(Vec3::new(0.0, 1.0, 0.0), f)
+    };
+    let (mut left, mut right, mut empty) = (0, 0, 0);
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let p = pixel(&picture, px, py);
+            let red = fogged(Vec3::new(1.0, 0.0, 0.0), px, py, 0.5);
+            let blue = fogged(Vec3::new(0.0, 0.0, 1.0), px, py, 0.3) * 0.5;
+            let is_left = near(p[0], red.x) && near(p[1], red.y) && near(p[2], red.z);
+            let is_right = near(p[0], blue.x) && near(p[1], blue.y) && near(p[2], blue.z);
+            let is_empty = p[..3] == [0.0, 0.0, 0.0];
+            // Hard edges: every pixel is the background or exactly a particle's colour.
+            assert!(
+                is_left || is_right || is_empty,
+                "pixel ({px},{py}) = {p:?} is a blend; red {red} blue {blue}"
+            );
+            left += usize::from(is_left && !is_empty);
+            right += usize::from(is_right && !is_empty);
+            empty += usize::from(is_empty);
+        }
+    }
+    // The opaque quad covers x in [-0.9, -0.1] and y in [-0.4, 0.4]: 23 x 26 pixels or so.
+    assert!(
+        left > 400 && right > 400 && empty > 2000,
+        "left {left} right {right} empty {empty}"
+    );
+    // Inside the opaque quad the additive one behind it (z 0.8) is hidden by depth: no blue.
+    for py in 22..42 {
+        for px in 6..26 {
+            assert!(
+                pixel(&picture, px, py)[2] <= 0.01,
+                "blue leaked through the depth test at ({px},{py})"
+            );
+        }
+    }
+    // The additive quad in front adds light over the background.
+    let centre = pixel(&picture, 48, 32);
+    assert!(centre[1] > 0.02 || centre[2] > 0.08, "{centre:?}");
+}
+
+#[test]
+fn smoke_is_order_free_depth_tested_and_resolves_over_the_scene() {
+    let Some(g) = gpu() else { return };
+    // Smoke is drawn against the scene's depth: the view keeps it.
+    let mut rig = Rig::new(g, view_settings(true), Hooks::default(), Config::new(64));
+    let mut layout = Layout::default();
+    layout.add("quad", 1);
+    layout.add("puff", 1);
+    let program = rig
+        .p()
+        .add_program(
+            &layout,
+            &[
+                recipe("quad", "fn quad_update(i: SbInstance, local: u32, slot: u32) {
+                    sb_write(slot, mat4x4(vec4(0.4, 0.0, 0.0, 0.0), vec4(0.0, 0.4, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0),
+                        vec4(-0.5, 0.0, 0.2, 1.0)), vec4(1.0, 0.0, 0.0, 1.0), vec4(0.0)); }"),
+                recipe("puff", "fn puff_update(i: SbInstance, local: u32, slot: u32) {
+                    sb_write(slot, mat4x4(vec4(0.8, 0.0, 0.0, 0.0), vec4(0.0, 0.4, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0),
+                        vec4(0.0, 0.0, 0.5, 1.0)), vec4(1.0, 1.0, 1.0, 0.5), vec4(0.0)); }"),
+            ],
+        )
+        .unwrap();
+    let mesh = quad_mesh(&rig.g.device);
+    rig.p()
+        .add_draw(
+            program,
+            DrawRecipe::new(
+                "quad",
+                vec![vertex_layout()],
+                DRAW,
+                Blend::Opaque,
+                Stage::Opaque,
+                0..1,
+            ),
+            mesh,
+        )
+        .unwrap();
+    let mut smoke = DrawRecipe::new(
+        "puff",
+        vec![vertex_layout()],
+        SMOKE_DRAW,
+        Blend::Smoke,
+        Stage::Transparent,
+        1..2,
+    );
+    smoke.cull = None;
+    let mesh = quad_mesh(&rig.g.device);
+    rig.p().add_draw(program, smoke, mesh).unwrap();
+    assert!(!rig.p().has_smoke(), "nothing queued yet");
+    let step = rig.p().smoke_resolve();
+    rig.renderer.set_post(rig.view, vec![Box::new(step)]);
+    rig.queue(program, &[SbInstance::placed(Mat4::IDENTITY, 0, 2)])
+        .unwrap();
+    rig.frame();
+    assert!(rig.p().has_smoke());
+    let picture = rig.picture();
+    // Where the opaque quad is in front of the smoke, the scene shows unchanged.
+    let behind = pixel(&picture, 12, 32);
+    assert!(
+        (behind[0] - 1.0).abs() < 0.01 && behind[1].abs() < 0.01,
+        "{behind:?}"
+    );
+    // Where the smoke is alone, white at alpha 0.5 over black is 0.5 grey.
+    let clear = pixel(&picture, 44, 32);
+    assert!(
+        clear[..3].iter().all(|v| (v - 0.5).abs() < 0.01),
+        "{clear:?}"
+    );
+    // Outside both, the background is untouched.
+    assert_eq!(pixel(&picture, 32, 4)[..3], [0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn smoke_without_stored_depth_is_an_error_not_a_silent_skip() {
+    let Some(g) = gpu() else { return };
+    let mut rig = Rig::plain(g, Config::new(64));
+    let mut layout = Layout::default();
+    layout.add("puff", 1);
+    let program = rig
+        .p()
+        .add_program(
+            &layout,
+            &[recipe(
+                "puff",
+                "fn puff_update(i: SbInstance, local: u32, slot: u32) { sb_hide(slot); }",
+            )],
+        )
+        .unwrap();
+    let mut smoke = DrawRecipe::new(
+        "puff",
+        vec![vertex_layout()],
+        SMOKE_DRAW,
+        Blend::Smoke,
+        Stage::Transparent,
+        0..1,
+    );
+    smoke.cull = None;
+    let mesh = quad_mesh(&rig.g.device);
+    rig.p().add_draw(program, smoke, mesh).unwrap();
+    let step = rig.p().smoke_resolve();
+    rig.renderer.set_post(rig.view, vec![Box::new(step)]);
+    rig.queue(program, &[SbInstance::placed(Mat4::IDENTITY, 0, 1)])
+        .unwrap();
+    let result = rig.renderer.render(
+        &FrameInput {
+            time: 0.0,
+            frame: 1,
+        },
+        &[ViewFrame {
+            view: rig.view,
+            camera: ViewCamera {
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                eye: Vec3::ZERO,
+            },
+            clear: wgpu::Color::BLACK,
+        }],
+        &mut rig.g.egui,
+    );
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("store_depth"), "{error:#}");
+}

@@ -20,3 +20,8 @@ bytemuck = { version = "1.24", features = ["derive"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 starboard-render = { path = "../starboard-render" }
 wgpu = { version = "=27.0.1", default-features = false, features = ["std", "wgsl"] }
+
+# Headless GPU tests: a native adapter if there is one (skipped otherwise).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+eframe = { version = "=0.33.3", default-features = false, features = ["wgpu"] }
+pollster = "0.4"
