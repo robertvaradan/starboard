@@ -20,6 +20,7 @@ web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wayland"] }
 wgpu = { version = "=27.0.1", default-features = false, features = ["vulkan", "metal"] }
 

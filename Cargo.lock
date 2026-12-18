@@ -2412,6 +2412,7 @@ dependencies = [
  "console_error_panic_hook",
  "eframe",
  "egui",
+ "image",
  "js-sys",
  "pollster",
  "serde_json",

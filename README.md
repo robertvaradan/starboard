@@ -17,7 +17,10 @@ branch.
 | `agent_bridge` | a loopback HTTP bridge with a token, for scripts and agents | â€” |
 | `widgets` | labels egui widgets so scripts can find and click them | same |
 | `pointer` | nothing (use egui's `CursorGrab`) | locks the pointer to the canvas and reports raw mouse movement, for mouse look |
-| `gpu_timer` | times a span of render passes with timestamp queries, read back without stalling | same, where the browser offers timestamp queries |
+| `gpu_timer` | times render and compute passes with timestamp queries: one span, or any number of timestamps the passes choose, summed by span; measures only the frames you pick, read back without stalling | same, where the browser offers timestamp queries |
+| `msaa` | `supported_samples` lists the sample counts (1, 2, 4, 8) a device can draw a set of formats with; `nearest_samples` maps a wish onto one | same |
+| `view_size` | `ViewSize::target` turns a window's size into the size of the target a scene is drawn at: a scale (above or below 1), a GPU size limit and an optional line cap | same |
+| `capture` | `read_rgba8` reads a texture back as tightly packed RGBA bytes, `save_png` writes them, `capture_png` does both | — |
 
 ## Use
 
