@@ -50,8 +50,8 @@ pub struct ViewSetup<'a> {
     /// What the view was made with: the pipelines match its formats,
     /// sample count and depth direction.
     pub settings: &'a ViewSettings,
-    /// What the view was made with: its WGSL goes into every particle
-    /// shader (the core does not hand it out).
+    /// The view's game slots (`Renderer::game_slots(view)`): their WGSL goes
+    /// into every particle shader.
     pub game_slots: &'a GameSlots,
     /// The view's hooks, as passed to `compose` for the game's own shaders.
     pub hooks: &'a Hooks,
@@ -217,11 +217,9 @@ impl Particles {
     /// there is no [`ViewCtx`] yet, use [`Particles::for_view`].
     ///
     /// `capacity` is the number of state slots (96 bytes each); [`Config`]
-    /// has the other sizes. `game_slots` is what the view was made with: the
-    /// core does not hand it out, and particle shaders need its WGSL.
+    /// has the other sizes. The view's game slots come from `view`.
     pub fn new(
         view: &ViewCtx<'_>,
-        game_slots: &GameSlots,
         capacity: u32,
         slots: ParticleSlots,
         hooks: &Hooks,
@@ -231,7 +229,7 @@ impl Particles {
                 device: view.device,
                 frame_layout: view.frame_layout,
                 settings: view.settings,
-                game_slots,
+                game_slots: view.game_slots,
                 hooks,
             },
             Config::new(capacity),

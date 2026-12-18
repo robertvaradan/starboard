@@ -90,7 +90,7 @@ impl Rig {
                 device: &g.device,
                 frame_layout: renderer.frame_layout(view),
                 settings: &settings,
-                game_slots: &GameSlots::default(),
+                game_slots: renderer.game_slots(view),
                 hooks: &hooks,
             },
             config,
