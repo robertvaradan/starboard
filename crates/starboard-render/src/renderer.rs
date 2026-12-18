@@ -1,0 +1,1100 @@
+//! The [`Renderer`]: owns the views and runs a frame (see [`crate::view`]).
+use crate::frame::{self, BINDING_FRAME, BINDING_LIGHTING, SbFrame, SbLighting};
+use crate::post::{PostCtx, PostSetup, PostStep};
+use crate::view::{
+    DepthConvention, DrawCtx, EncodeCtx, FeatureId, FrameInput, GameSlots, Output, PrepareCtx,
+    RenderFeature, Stage, ViewCamera, ViewCtx, ViewFrame, ViewId, ViewSettings, ViewTargets,
+};
+use crate::wgsl::{FrameLighting, GAME_SLOT_START};
+use anyhow::{Context, Result, bail, ensure};
+use eframe::egui_wgpu;
+use std::any::Any;
+use std::collections::BTreeSet;
+
+struct FeatureSlot {
+    id: FeatureId,
+    priority: i32,
+    feature: Box<dyn RenderFeature>,
+    /// Has been told the targets' size.
+    sized: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TargetKey {
+    size: [u32; 2],
+    hdr_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    samples: u32,
+    store_depth: bool,
+}
+
+struct Targets {
+    key: TargetKey,
+    hdr: wgpu::Texture,
+    hdr_view: wgpu::TextureView,
+    msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
+    depth_view: wgpu::TextureView,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct OutputKey {
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    output: Output,
+}
+
+struct OutputTarget {
+    key: OutputKey,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    egui_id: Option<egui::TextureId>,
+}
+
+struct SceneCopy {
+    view: wgpu::TextureView,
+    texture: wgpu::Texture,
+}
+
+struct PostMid {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// What a step reads and writes, worked out when the chain is (re)built.
+struct PostPlan {
+    in_place: bool,
+    input_size: [u32; 2],
+    output_format: wgpu::TextureFormat,
+    output_size: [u32; 2],
+    /// The target between this step and the next (never the last).
+    mid: Option<PostMid>,
+}
+
+#[derive(Default)]
+struct PostChain {
+    steps: Vec<Box<dyn PostStep>>,
+    plan: Vec<PostPlan>,
+    /// Steps get `resize` and the plan is rebuilt at the next render.
+    dirty: bool,
+}
+
+pub(crate) struct ViewState {
+    settings: ViewSettings,
+    slot_entries: Vec<wgpu::BindGroupLayoutEntry>,
+    shown: [u32; 2],
+    layout: wgpu::BindGroupLayout,
+    group: Option<wgpu::BindGroup>,
+    frame_buffer: wgpu::Buffer,
+    lighting_buffer: wgpu::Buffer,
+    lighting: FrameLighting,
+    lighting_dirty: bool,
+    #[cfg(feature = "fog")]
+    fog_buffer: wgpu::Buffer,
+    #[cfg(feature = "fog")]
+    pub(crate) fog: crate::fog::StandardFog,
+    #[cfg(feature = "fog")]
+    pub(crate) fog_dirty: bool,
+    targets: Targets,
+    scene_copy: Option<SceneCopy>,
+    output: OutputTarget,
+    features: Vec<FeatureSlot>,
+    post: PostChain,
+    camera: ViewCamera,
+    input: FrameInput,
+}
+
+/// Owns the views; the game owns the device and queue (from eframe).
+pub struct Renderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    views: Vec<Option<ViewState>>,
+    next_feature: u32,
+}
+
+fn texture_2d(
+    device: &wgpu::Device,
+    label: &str,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    samples: u32,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+fn make_targets(device: &wgpu::Device, key: TargetKey) -> Targets {
+    let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let hdr = texture_2d(
+        device,
+        "starboard hdr",
+        key.size,
+        key.hdr_format,
+        1,
+        attach
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+    );
+    let hdr_view = hdr.create_view(&Default::default());
+    let msaa = (key.samples > 1).then(|| {
+        let texture = texture_2d(
+            device,
+            "starboard hdr samples",
+            key.size,
+            key.hdr_format,
+            key.samples,
+            attach,
+        );
+        let view = texture.create_view(&Default::default());
+        (texture, view)
+    });
+    let depth_usage = if key.store_depth {
+        attach | wgpu::TextureUsages::TEXTURE_BINDING
+    } else {
+        attach
+    };
+    let depth = texture_2d(
+        device,
+        "starboard depth",
+        key.size,
+        key.depth_format,
+        key.samples,
+        depth_usage,
+    );
+    let depth_view = depth.create_view(&Default::default());
+    Targets {
+        key,
+        hdr,
+        hdr_view,
+        msaa,
+        depth_view,
+    }
+}
+
+fn validate_settings(settings: &ViewSettings) -> Result<()> {
+    ensure!(
+        matches!(settings.samples, 1 | 2 | 4 | 8),
+        "Sample count {} is not 1, 2, 4 or 8",
+        settings.samples
+    );
+    ensure!(
+        settings.depth_format.has_depth_aspect() && !settings.depth_format.has_stencil_aspect(),
+        "{:?} is not a depth-only format",
+        settings.depth_format
+    );
+    ensure!(
+        settings.size.scale > 0.0 && settings.size.scale.is_finite(),
+        "View scale {} is not a positive number",
+        settings.size.scale
+    );
+    Ok(())
+}
+
+fn validate_slots(slots: &GameSlots) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for entry in &slots.entries {
+        ensure!(
+            entry.binding >= GAME_SLOT_START,
+            "Game slot binding {} is below {GAME_SLOT_START}, which starboard owns",
+            entry.binding
+        );
+        ensure!(
+            seen.insert(entry.binding),
+            "Game slot binding {} is declared twice",
+            entry.binding
+        );
+    }
+    Ok(())
+}
+
+impl ViewState {
+    /// Size of the scene targets and of the output, both within the device.
+    fn sizes(&self, device: &wgpu::Device) -> ([u32; 2], [u32; 2]) {
+        let limit = device.limits().max_texture_dimension_2d;
+        let shown = self.shown.map(|side| side.clamp(1, limit));
+        let target = self
+            .settings
+            .size
+            .target(shown)
+            .map(|side| side.clamp(1, limit));
+        (target, shown)
+    }
+
+    fn target_key(&self, device: &wgpu::Device) -> TargetKey {
+        TargetKey {
+            size: self.sizes(device).0,
+            hdr_format: self.settings.hdr_format,
+            depth_format: self.settings.depth_format,
+            samples: self.settings.samples,
+            store_depth: self.settings.store_depth,
+        }
+    }
+
+    fn output_key(&self, device: &wgpu::Device) -> OutputKey {
+        OutputKey {
+            size: self.sizes(device).1,
+            format: self.settings.output_format,
+            output: self.settings.output,
+        }
+    }
+
+    fn view_ctx<'a>(
+        &'a self,
+        device: &'a wgpu::Device,
+        queue: &'a wgpu::Queue,
+        id: ViewId,
+    ) -> ViewCtx<'a> {
+        ViewCtx {
+            device,
+            queue,
+            view: id,
+            settings: &self.settings,
+            size: self.targets.key.size,
+            camera: &self.camera,
+            input: &self.input,
+            frame_layout: &self.layout,
+            frame_group: self.group.as_ref().expect("checked before the frame"),
+        }
+    }
+
+    fn view_targets(&self, split: bool) -> ViewTargets<'_> {
+        ViewTargets {
+            hdr: &self.targets.hdr_view,
+            hdr_texture: &self.targets.hdr,
+            multisampled: self.targets.msaa.as_ref().map(|m| &m.1),
+            depth: &self.targets.depth_view,
+            scene_copy: self
+                .scene_copy
+                .as_ref()
+                .filter(|_| split)
+                .map(|copy| &copy.view),
+        }
+    }
+
+    fn build_group(
+        &self,
+        device: &wgpu::Device,
+        game: &[wgpu::BindGroupEntry<'_>],
+    ) -> wgpu::BindGroup {
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: BINDING_FRAME,
+                resource: self.frame_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: BINDING_LIGHTING,
+                resource: self.lighting_buffer.as_entire_binding(),
+            },
+        ];
+        #[cfg(feature = "fog")]
+        entries.push(wgpu::BindGroupEntry {
+            binding: frame::BINDING_FOG,
+            resource: self.fog_buffer.as_entire_binding(),
+        });
+        entries.extend_from_slice(game);
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("starboard frame"),
+            layout: &self.layout,
+            entries: &entries,
+        })
+    }
+
+    /// Remakes whatever the settings or shown size changed. Returns whether
+    /// the scene targets were remade.
+    fn sync(&mut self, device: &wgpu::Device, egui: &mut egui_wgpu::Renderer) -> bool {
+        let mut remade = false;
+        let key = self.target_key(device);
+        if key != self.targets.key {
+            self.targets = make_targets(device, key);
+            self.scene_copy = None;
+            self.post.dirty = true;
+            remade = true;
+        }
+        let key = self.output_key(device);
+        if key != self.output.key {
+            let texture = texture_2d(
+                device,
+                "starboard output",
+                key.size,
+                key.format,
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+            );
+            let view = texture.create_view(&Default::default());
+            match (key.output, self.output.egui_id) {
+                (Output::Egui { filter }, Some(id)) => {
+                    egui.update_egui_texture_from_wgpu_texture(device, &view, filter, id)
+                }
+                (Output::Egui { filter }, None) => {
+                    self.output.egui_id = Some(egui.register_native_texture(device, &view, filter));
+                }
+                (Output::Texture, Some(id)) => {
+                    egui.free_texture(&id);
+                    self.output.egui_id = None;
+                }
+                (Output::Texture, None) => {}
+            }
+            self.output.texture = texture;
+            self.output.view = view;
+            self.output.key = key;
+            self.post.dirty = true;
+        }
+        remade
+    }
+
+    fn ensure_scene_copy(&mut self, device: &wgpu::Device) {
+        if self.scene_copy.is_none() {
+            let texture = texture_2d(
+                device,
+                "starboard scene copy",
+                self.targets.key.size,
+                self.settings.hdr_format,
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+            );
+            let view = texture.create_view(&Default::default());
+            self.scene_copy = Some(SceneCopy { view, texture });
+        }
+    }
+
+    /// Works out every step's formats and sizes, makes the targets between
+    /// steps and tells the steps. Fails when the chain cannot reach the
+    /// output (see [`ViewSettings::output_format`]).
+    fn rebuild_post(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
+        self.post.dirty = false;
+        self.post.plan.clear();
+        let mut format = self.settings.hdr_format;
+        let mut size = self.targets.key.size;
+        let output_size = self.output.key.size;
+        let output_format = self.settings.output_format;
+        let count = self.post.steps.len();
+        for (i, step) in self.post.steps.iter_mut().enumerate() {
+            let last = i + 1 == count;
+            let in_place = step.in_place();
+            let mut setup = PostSetup {
+                device,
+                queue,
+                input_format: format,
+                input_size: size,
+                output_format: if last && !in_place {
+                    output_format
+                } else {
+                    format
+                },
+                output_size: if last && !in_place { output_size } else { size },
+                samples: self.settings.samples,
+            };
+            if in_place {
+                step.resize(&setup)?;
+                self.post.plan.push(PostPlan {
+                    in_place,
+                    input_size: size,
+                    output_format: format,
+                    output_size: size,
+                    mid: None,
+                });
+                continue;
+            }
+            setup.output_format = step.output_format(&setup);
+            if last {
+                ensure!(
+                    setup.output_format == output_format,
+                    "The last post step writes {:?} but the view's output is {:?}",
+                    setup.output_format,
+                    output_format
+                );
+            }
+            step.resize(&setup)?;
+            let mid = (!last).then(|| {
+                let texture = texture_2d(
+                    device,
+                    "starboard post",
+                    setup.output_size,
+                    setup.output_format,
+                    1,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                );
+                let view = texture.create_view(&Default::default());
+                PostMid { texture, view }
+            });
+            self.post.plan.push(PostPlan {
+                in_place,
+                input_size: size,
+                output_format: setup.output_format,
+                output_size: setup.output_size,
+                mid,
+            });
+            format = setup.output_format;
+            size = setup.output_size;
+        }
+        let ends_in_output = self.post.plan.last().is_some_and(|plan| !plan.in_place);
+        if !ends_in_output {
+            ensure!(
+                format == output_format && size == output_size,
+                "With no post step writing the output, the picture ({format:?}, {size:?}) is \
+                 copied to it and must match it exactly ({output_format:?}, {output_size:?}): \
+                 starboard converts and resizes nothing by itself"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Renderer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            views: Vec::new(),
+            next_feature: 0,
+        }
+    }
+
+    fn state(&self, view: ViewId) -> &ViewState {
+        self.views
+            .get(view.0 as usize)
+            .and_then(Option::as_ref)
+            .expect("the view was removed")
+    }
+
+    pub(crate) fn view_mut(&mut self, view: ViewId) -> &mut ViewState {
+        self.views
+            .get_mut(view.0 as usize)
+            .and_then(Option::as_mut)
+            .expect("the view was removed")
+    }
+
+    /// Makes a view. Its targets start 1×1 until [`Self::set_shown_size`]
+    /// and the first [`Self::render`]. With game slots declared, the view
+    /// cannot render until [`Self::set_slots`] gave them resources.
+    pub fn create_view(
+        &mut self,
+        settings: ViewSettings,
+        slots: GameSlots,
+        egui: &mut egui_wgpu::Renderer,
+    ) -> Result<ViewId> {
+        validate_settings(&settings)?;
+        validate_slots(&slots)?;
+        let device = &self.device;
+        let mut entries = frame::starboard_entries();
+        entries.extend(slots.entries.iter().cloned());
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("starboard frame"),
+            entries: &entries,
+        });
+        let buffer = |label: &str, size: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let shown = [1, 1];
+        let key = TargetKey {
+            size: settings.size.target(shown),
+            hdr_format: settings.hdr_format,
+            depth_format: settings.depth_format,
+            samples: settings.samples,
+            store_depth: settings.store_depth,
+        };
+        let targets = make_targets(device, key);
+        let output_key = OutputKey {
+            size: shown,
+            format: settings.output_format,
+            output: settings.output,
+        };
+        let texture = texture_2d(
+            device,
+            "starboard output",
+            shown,
+            settings.output_format,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+        );
+        let view = texture.create_view(&Default::default());
+        let egui_id = match settings.output {
+            Output::Egui { filter } => Some(egui.register_native_texture(device, &view, filter)),
+            Output::Texture => None,
+        };
+        let mut state = ViewState {
+            slot_entries: slots.entries,
+            shown,
+            layout,
+            group: None,
+            frame_buffer: buffer("starboard frame block", size_of::<SbFrame>()),
+            lighting_buffer: buffer("starboard lighting block", size_of::<SbLighting>()),
+            lighting: FrameLighting::default(),
+            lighting_dirty: true,
+            #[cfg(feature = "fog")]
+            fog_buffer: buffer("starboard fog block", size_of::<crate::fog::SbFog>()),
+            #[cfg(feature = "fog")]
+            fog: crate::fog::StandardFog::NONE,
+            #[cfg(feature = "fog")]
+            fog_dirty: true,
+            targets,
+            scene_copy: None,
+            output: OutputTarget {
+                key: output_key,
+                texture,
+                view,
+                egui_id,
+            },
+            features: Vec::new(),
+            post: PostChain {
+                dirty: true,
+                ..Default::default()
+            },
+            camera: ViewCamera {
+                view: glam::Mat4::IDENTITY,
+                projection: glam::Mat4::IDENTITY,
+                eye: glam::Vec3::ZERO,
+            },
+            input: FrameInput {
+                time: 0.0,
+                frame: 0,
+            },
+            settings,
+        };
+        if state.slot_entries.is_empty() {
+            state.group = Some(state.build_group(device, &[]));
+        }
+        self.views.push(Some(state));
+        Ok(ViewId(self.views.len() as u32 - 1))
+    }
+
+    /// Takes the view down and frees its egui texture. Its id is not reused.
+    pub fn remove_view(&mut self, view: ViewId, egui: &mut egui_wgpu::Renderer) {
+        if let Some(state) = self.views.get_mut(view.0 as usize).and_then(Option::take)
+            && let Some(id) = state.output.egui_id
+        {
+            egui.free_texture(&id);
+        }
+    }
+
+    /// Swap the resources behind the view's game slots, e.g. a recreated
+    /// shadow map. The layout stays; the view is not rebuilt. Every slot the
+    /// view declared must be given, and no others.
+    pub fn set_slots(&mut self, view: ViewId, entries: &[wgpu::BindGroupEntry<'_>]) -> Result<()> {
+        let device = self.device.clone();
+        let state = self.view_mut(view);
+        let want: BTreeSet<u32> = state.slot_entries.iter().map(|e| e.binding).collect();
+        let got: BTreeSet<u32> = entries.iter().map(|e| e.binding).collect();
+        ensure!(
+            got.len() == entries.len() && got == want,
+            "Slot bindings given {got:?} differ from the {want:?} the view declared"
+        );
+        state.group = Some(state.build_group(&device, entries));
+        Ok(())
+    }
+
+    /// Change settings later (antialiasing, scale). Targets and the
+    /// output are remade at the next render; features get `resize` and must
+    /// rebuild pipelines whose formats or sample count changed (see
+    /// [`crate::pipeline::PipelineCache`]).
+    pub fn set_settings(&mut self, view: ViewId, settings: ViewSettings) -> Result<()> {
+        validate_settings(&settings)?;
+        self.view_mut(view).settings = settings;
+        Ok(())
+    }
+
+    /// The size the view is shown at; targets follow after scale and caps.
+    pub fn set_shown_size(&mut self, view: ViewId, size: [u32; 2]) {
+        self.view_mut(view).shown = size;
+    }
+
+    pub fn add_feature(
+        &mut self,
+        view: ViewId,
+        feature: Box<dyn RenderFeature>,
+        priority: i32,
+    ) -> FeatureId {
+        let id = FeatureId(self.next_feature);
+        self.next_feature += 1;
+        let state = self.view_mut(view);
+        let at = state.features.partition_point(|s| s.priority <= priority);
+        state.features.insert(
+            at,
+            FeatureSlot {
+                id,
+                priority,
+                feature,
+                sized: false,
+            },
+        );
+        id
+    }
+
+    pub fn feature_mut<T: RenderFeature>(&mut self, id: FeatureId) -> Option<&mut T> {
+        let slot = self
+            .views
+            .iter_mut()
+            .flatten()
+            .flat_map(|state| state.features.iter_mut())
+            .find(|slot| slot.id == id)?;
+        let any: &mut dyn Any = &mut *slot.feature;
+        any.downcast_mut::<T>()
+    }
+
+    pub fn remove_feature(&mut self, id: FeatureId) -> Option<Box<dyn RenderFeature>> {
+        for state in self.views.iter_mut().flatten() {
+            if let Some(at) = state.features.iter().position(|s| s.id == id) {
+                return Some(state.features.remove(at).feature);
+            }
+        }
+        None
+    }
+
+    /// Replaces the view's post chain. See [`crate::post`].
+    pub fn set_post(&mut self, view: ViewId, steps: Vec<Box<dyn PostStep>>) {
+        let state = self.view_mut(view);
+        state.post.steps = steps;
+        state.post.dirty = true;
+    }
+
+    pub fn set_frame_lighting(&mut self, view: ViewId, lighting: FrameLighting) {
+        let state = self.view_mut(view);
+        state.lighting = lighting;
+        state.lighting_dirty = true;
+    }
+
+    /// Draws the given views in order into one encoder and submits once.
+    ///
+    /// Optional GPU timing around the submission is not wired in yet.
+    pub fn render(
+        &mut self,
+        input: &FrameInput,
+        views: &[ViewFrame],
+        egui: &mut egui_wgpu::Renderer,
+    ) -> Result<()> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("starboard frame"),
+            });
+        for frame in views {
+            let state = self
+                .views
+                .get_mut(frame.view.0 as usize)
+                .and_then(Option::as_mut)
+                .context("Rendering a view that was removed")?;
+            render_view(
+                &self.device,
+                &self.queue,
+                state,
+                frame,
+                input,
+                &mut encoder,
+                egui,
+            )?;
+        }
+        self.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// The view's target size (HDR, depth and samples), after scale and caps.
+    pub fn size(&self, view: ViewId) -> [u32; 2] {
+        self.state(view).sizes(&self.device).0
+    }
+
+    /// The size of the view's output texture: the shown size.
+    pub fn output_size(&self, view: ViewId) -> [u32; 2] {
+        self.state(view).sizes(&self.device).1
+    }
+
+    pub fn frame_layout(&self, view: ViewId) -> &wgpu::BindGroupLayout {
+        &self.state(view).layout
+    }
+
+    /// For [`Output::Egui`] views.
+    pub fn texture_id(&self, view: ViewId) -> Option<egui::TextureId> {
+        self.state(view).output.egui_id
+    }
+
+    /// The finished picture, for [`Output::Texture`] views (and captures).
+    /// It is replaced when the output is remade at the next render.
+    pub fn output(&self, view: ViewId) -> &wgpu::Texture {
+        &self.state(view).output.texture
+    }
+
+    /// The view's finished picture as tightly packed RGBA8 rows, at its
+    /// shown size, as of the last [`Self::render`]. Waits for the GPU, so
+    /// call it between frames (a capture tool, a test), never inside one.
+    /// See `starboard::capture::read_rgba8` for the formats and how values
+    /// are read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_rgba8(&self, view: ViewId) -> Result<Vec<u8>> {
+        starboard::capture::read_rgba8(
+            &self.device,
+            &self.queue,
+            self.output(view),
+            self.output_size(view),
+        )
+    }
+
+    /// [`Self::capture_rgba8`], saved as a PNG file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_png(&self, view: ViewId, path: impl AsRef<std::path::Path>) -> Result<()> {
+        starboard::capture::capture_png(
+            &self.device,
+            &self.queue,
+            self.output(view),
+            self.output_size(view),
+            path,
+        )
+    }
+
+    /// The finished picture as a view, for binding.
+    pub fn output_view(&self, view: ViewId) -> &wgpu::TextureView {
+        &self.state(view).output.view
+    }
+}
+
+fn render_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &mut ViewState,
+    frame: &ViewFrame,
+    input: &FrameInput,
+    encoder: &mut wgpu::CommandEncoder,
+    egui: &mut egui_wgpu::Renderer,
+) -> Result<()> {
+    ensure!(
+        state.group.is_some(),
+        "The view declares game slots; call set_slots before rendering it"
+    );
+    state.camera = frame.camera;
+    state.input = *input;
+    let remade = state.sync(device, egui);
+    if state.post.dirty {
+        state.rebuild_post(device, queue)?;
+    }
+    // The frame block, lighting and fog are small writes, once per frame.
+    let block = SbFrame::new(
+        &state.camera,
+        state.settings.depth,
+        state.targets.key.size,
+        state.settings.samples,
+        input,
+    );
+    queue.write_buffer(&state.frame_buffer, 0, bytemuck::bytes_of(&block));
+    if std::mem::take(&mut state.lighting_dirty) {
+        let lighting = SbLighting::from(&state.lighting);
+        queue.write_buffer(&state.lighting_buffer, 0, bytemuck::bytes_of(&lighting));
+    }
+    #[cfg(feature = "fog")]
+    if std::mem::take(&mut state.fog_dirty) {
+        queue.write_buffer(
+            &state.fog_buffer,
+            0,
+            bytemuck::bytes_of(&state.fog.to_gpu()),
+        );
+    }
+    let mut features = std::mem::take(&mut state.features);
+    let mut steps = std::mem::take(&mut state.post.steps);
+    let result = run_view(
+        device,
+        queue,
+        state,
+        frame,
+        remade,
+        &mut features,
+        &mut steps,
+        encoder,
+    );
+    state.features = features;
+    state.post.steps = steps;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &mut ViewState,
+    frame: &ViewFrame,
+    remade: bool,
+    features: &mut [FeatureSlot],
+    steps: &mut [Box<dyn PostStep>],
+    encoder: &mut wgpu::CommandEncoder,
+) -> Result<()> {
+    let id = frame.view;
+    // Features hear about the targets' size, once and after each remake.
+    {
+        let ctx = state.view_ctx(device, queue, id);
+        for slot in features.iter_mut().filter(|s| remade || !s.sized) {
+            slot.feature.resize(&ctx)?;
+            slot.sized = true;
+        }
+    }
+    // 1. prepare
+    let mut want_copy = false;
+    {
+        let ctx = state.view_ctx(device, queue, id);
+        for slot in features.iter_mut() {
+            let mut prepare = PrepareCtx {
+                view: ctx,
+                scene_copy: &mut want_copy,
+            };
+            slot.feature.prepare(&mut prepare)?;
+        }
+    }
+    if want_copy {
+        state.ensure_scene_copy(device);
+    }
+    let split = want_copy;
+    let state = &*state;
+    // 2. own passes before the scene
+    for stage in [Stage::Shadow, Stage::Compute] {
+        for slot in features.iter_mut() {
+            let mut ctx = EncodeCtx {
+                view: state.view_ctx(device, queue, id),
+                encoder: &mut *encoder,
+                targets: state.view_targets(split),
+            };
+            slot.feature.encode(stage, &mut ctx)?;
+        }
+    }
+    // 3.–4. the scene
+    scene_passes(device, queue, state, frame, split, features, encoder);
+    // 5. own passes on the resolved picture
+    for slot in features.iter_mut() {
+        let mut ctx = EncodeCtx {
+            view: state.view_ctx(device, queue, id),
+            encoder: &mut *encoder,
+            targets: state.view_targets(split),
+        };
+        slot.feature.encode(Stage::Resolved, &mut ctx)?;
+    }
+    // 6. post
+    run_post(device, queue, state, steps, encoder)
+}
+
+fn draw_stages(
+    features: &[FeatureSlot],
+    stages: &[Stage],
+    pass: &mut wgpu::RenderPass<'_>,
+    ctx: &DrawCtx<'_>,
+) {
+    for &stage in stages {
+        pass.set_bind_group(0, ctx.view.frame_group, &[]);
+        for slot in features {
+            slot.feature.draw(stage, pass, ctx);
+        }
+    }
+}
+
+fn scene_passes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &ViewState,
+    frame: &ViewFrame,
+    split: bool,
+    features: &[FeatureSlot],
+    encoder: &mut wgpu::CommandEncoder,
+) {
+    let targets = &state.targets;
+    let settings = &state.settings;
+    let msaa = targets.msaa.as_ref().map(|m| &m.1);
+    let color_view = msaa.unwrap_or(&targets.hdr_view);
+    let copy = state.scene_copy.as_ref().filter(|_| split);
+    let ctx_a = DrawCtx {
+        view: state.view_ctx(device, queue, frame.view),
+        scene_copy: None,
+    };
+    {
+        // Pass A: into the samples when there are any, resolved in the pass.
+        let resolve = msaa.map(|_| match copy {
+            Some(copy) => &copy.view,
+            None => &targets.hdr_view,
+        });
+        let keep_samples = split;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("starboard scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: resolve,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(frame.clear),
+                    store: if msaa.is_some() && !keep_samples {
+                        wgpu::StoreOp::Discard
+                    } else {
+                        wgpu::StoreOp::Store
+                    },
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(DepthConvention::clear(settings.depth)),
+                    store: if split || settings.store_depth {
+                        wgpu::StoreOp::Store
+                    } else {
+                        wgpu::StoreOp::Discard
+                    },
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        let stages_a: &[Stage] = if split {
+            &[Stage::Background, Stage::Opaque, Stage::Sky]
+        } else {
+            &[
+                Stage::Background,
+                Stage::Opaque,
+                Stage::Sky,
+                Stage::Transparent,
+            ]
+        };
+        draw_stages(features, stages_a, &mut pass, &ctx_a);
+    }
+    let Some(copy) = copy else { return };
+    if msaa.is_none() {
+        // One sample: the colour is in the HDR target, copy it aside.
+        encoder.copy_texture_to_texture(
+            targets.hdr.as_image_copy(),
+            copy.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: targets.key.size[0],
+                height: targets.key.size[1],
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    // Pass B carries on from A.
+    let ctx_b = DrawCtx {
+        view: ctx_a.view,
+        scene_copy: Some(&copy.view),
+    };
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("starboard scene refract"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: color_view,
+            depth_slice: None,
+            resolve_target: msaa.map(|_| &targets.hdr_view),
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: if msaa.is_some() {
+                    wgpu::StoreOp::Discard
+                } else {
+                    wgpu::StoreOp::Store
+                },
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &targets.depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: if settings.store_depth {
+                    wgpu::StoreOp::Store
+                } else {
+                    wgpu::StoreOp::Discard
+                },
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
+    draw_stages(
+        features,
+        &[Stage::Refract, Stage::Transparent],
+        &mut pass,
+        &ctx_b,
+    );
+}
+
+fn run_post(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &ViewState,
+    steps: &mut [Box<dyn PostStep>],
+    encoder: &mut wgpu::CommandEncoder,
+) -> Result<()> {
+    debug_assert_eq!(steps.len(), state.post.plan.len());
+    let mut texture = &state.targets.hdr;
+    let mut input = &state.targets.hdr_view;
+    let depth = state
+        .settings
+        .store_depth
+        .then_some(&state.targets.depth_view);
+    let count = steps.len();
+    for (i, (step, plan)) in steps.iter_mut().zip(&state.post.plan).enumerate() {
+        let last = i + 1 == count;
+        let (out_texture, output) = if plan.in_place {
+            (texture, input)
+        } else if last {
+            (&state.output.texture, &state.output.view)
+        } else {
+            let mid = plan.mid.as_ref().expect("a middle step has a target");
+            (&mid.texture, &mid.view)
+        };
+        let mut ctx = PostCtx {
+            device,
+            queue,
+            encoder: &mut *encoder,
+            input,
+            input_size: plan.input_size,
+            depth,
+            output,
+            output_format: plan.output_format,
+            output_size: plan.output_size,
+            frame: state.input.frame,
+            time: state.input.time,
+        };
+        step.encode(&mut ctx)?;
+        if !plan.in_place {
+            texture = out_texture;
+            input = output;
+        }
+    }
+    // A chain that ends in place (or is empty) leaves the picture where it is.
+    if !state.post.plan.last().is_some_and(|plan| !plan.in_place) {
+        bail_unless_same(texture, &state.output.texture)?;
+        encoder.copy_texture_to_texture(
+            texture.as_image_copy(),
+            state.output.texture.as_image_copy(),
+            texture.size(),
+        );
+    }
+    Ok(())
+}
+
+fn bail_unless_same(from: &wgpu::Texture, to: &wgpu::Texture) -> Result<()> {
+    if from.format() != to.format() || from.size() != to.size() {
+        bail!(
+            "Cannot copy {:?} {:?} to the output {:?} {:?}",
+            from.format(),
+            from.size(),
+            to.format(),
+            to.size()
+        );
+    }
+    Ok(())
+}

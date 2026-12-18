@@ -1,0 +1,296 @@
+//! Views, stages and the features games plug into them.
+//!
+//! One [`Renderer`] runs any number of views per frame (a game's main view,
+//! a camera feed shown on a screen in the world, ...). Each view has its own
+//! camera, settings, targets, features, game slots in group 0 and post chain.
+//!
+//! Features are per view. A second view runs its own features: a feature
+//! that keeps a cached depth view may share it between views (it is not
+//! stale on the second), while per-frame work such as a live shadow copy
+//! may be skipped there.
+//!
+//! A frame of one view, in order:
+//! 1. `prepare` on every feature (uploads; may ask for a scene copy).
+//! 2. [`Stage::Shadow`], then [`Stage::Compute`]: `encode` only, own passes.
+//! 3. Scene pass A, into the HDR target (multisampled when `samples > 1`,
+//!    resolved in the pass; samples are discarded):
+//!    [`Stage::Background`], [`Stage::Opaque`], [`Stage::Sky`], and
+//!    [`Stage::Transparent`] when no scene copy was asked for.
+//! 4. Only when a feature asked for a scene copy this frame: A resolves into
+//!    [`ViewTargets::scene_copy`] (with one sample, the colour is copied
+//!    into it), then scene pass B (colour and depth loaded, so it carries
+//!    on from A): [`Stage::Refract`], then [`Stage::Transparent`]. The copy
+//!    texture is made on the first request; multisampled colour and depth
+//!    are stored only on frames that split, so an unused copy costs nothing.
+//! 5. [`Stage::Resolved`]: `encode` only, on the resolved HDR texture.
+//! 6. The view's post chain into its output (an empty chain copies the HDR
+//!    target); an egui view's texture is updated when its output was remade.
+//!
+//! Everything that depends on size is remade lazily at the start of
+//! [`Renderer::render`]: `set_shown_size` and `set_settings` only record
+//! the change, and [`Renderer::size`] answers for it at once.
+//!
+//! A view costs its targets, three small uniform buffers and one bind
+//! group. Nothing is created per frame but the passes; bind groups are
+//! remade only on a slot swap, and nothing waits on the GPU.
+//!
+//! Within a stage, features run by priority (low first), then in the order
+//! they were added.
+use anyhow::Result;
+use glam::{Mat4, Vec3};
+use std::any::Any;
+
+pub use crate::renderer::Renderer;
+pub use starboard::msaa::{nearest_samples, supported_samples};
+pub use starboard::view_size::ViewSize;
+
+/// Depth for a view. Shadow depth views always use [`DepthConvention::Standard`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DepthConvention {
+    /// Infinite far plane, cleared to 0, `GreaterEqual`.
+    ReverseZInfinite { near: f32 },
+    /// Cleared to 1, `Less`.
+    Standard { near: f32, far: f32 },
+}
+impl DepthConvention {
+    pub fn clear(self) -> f32 {
+        match self {
+            DepthConvention::ReverseZInfinite { .. } => 0.0,
+            DepthConvention::Standard { .. } => 1.0,
+        }
+    }
+    pub fn compare(self) -> wgpu::CompareFunction {
+        match self {
+            DepthConvention::ReverseZInfinite { .. } => wgpu::CompareFunction::GreaterEqual,
+            DepthConvention::Standard { .. } => wgpu::CompareFunction::Less,
+        }
+    }
+    /// Compare function for geometry drawn exactly at the far plane (a sky).
+    pub fn compare_at_far(self) -> wgpu::CompareFunction {
+        match self {
+            DepthConvention::ReverseZInfinite { .. } => wgpu::CompareFunction::GreaterEqual,
+            DepthConvention::Standard { .. } => wgpu::CompareFunction::LessEqual,
+        }
+    }
+    /// Right-handed perspective matching this convention; `fov_y` in radians.
+    pub fn perspective(self, fov_y: f32, aspect: f32) -> Mat4 {
+        match self {
+            DepthConvention::ReverseZInfinite { near } => {
+                Mat4::perspective_infinite_reverse_rh(fov_y, aspect, near)
+            }
+            DepthConvention::Standard { near, far } => {
+                Mat4::perspective_rh(fov_y, aspect, near, far)
+            }
+        }
+    }
+    /// Written into the frame block so WGSL can reconstruct positions.
+    pub fn wgsl_id(self) -> u32 {
+        match self {
+            DepthConvention::ReverseZInfinite { .. } => 0,
+            DepthConvention::Standard { .. } => 1,
+        }
+    }
+}
+
+/// Where a view's finished picture goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// Registered with egui as a native texture, drawn with `filter`; see
+    /// [`Renderer::texture_id`].
+    Egui { filter: wgpu::FilterMode },
+    /// A sampleable texture for the game, such as a screen in the world.
+    Texture,
+}
+
+/// Chosen by the game when it creates a view; nothing is picked for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewSettings {
+    /// Usually `Rgba16Float`.
+    pub hdr_format: wgpu::TextureFormat,
+    /// Usually `Depth32Float`.
+    pub depth_format: wgpu::TextureFormat,
+    pub depth: DepthConvention,
+    /// 1, 2, 4 or 8. See [`supported_samples`] for what an adapter allows.
+    pub samples: u32,
+    pub size: ViewSize,
+    /// What the last post step writes (an sRGB format, or a plain one
+    /// holding display values). With an empty post chain it must equal
+    /// `hdr_format` and the target must not be scaled or capped, or
+    /// [`Renderer::render`] fails for the view: a copy cannot convert or
+    /// resize. (Checked at render, since the chain is set after the view
+    /// is made.) The output texture is the view's shown size.
+    pub output_format: wgpu::TextureFormat,
+    pub output: Output,
+    /// Keep the scene depth after the scene passes, so later passes can
+    /// depth-test against it (read-only attachment) and post steps receive
+    /// it. Default off: depth is discarded after the resolve.
+    pub store_depth: bool,
+}
+impl Default for ViewSettings {
+    /// Rgba16Float HDR, Depth32Float standard depth (near 0.05, far 1000),
+    /// one sample, unscaled, Rgba8UnormSrgb into egui (linear filter),
+    /// depth not stored.
+    fn default() -> Self {
+        Self {
+            hdr_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: wgpu::TextureFormat::Depth32Float,
+            depth: DepthConvention::Standard {
+                near: 0.05,
+                far: 1000.0,
+            },
+            samples: 1,
+            size: ViewSize::lines(None),
+            output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            output: Output::Egui {
+                filter: wgpu::FilterMode::Linear,
+            },
+            store_depth: false,
+        }
+    }
+}
+
+/// A game's own entries in group 0, after starboard's (bindings 0..16).
+/// Group 0 is set without dynamic offsets, so these entries can't use them;
+/// per-draw data with offsets belongs in the game's own groups.
+/// Starboard-owned shaders (particles, the standard fog) see them too, so
+/// this is where a game's per-view environment goes: fog, lights, extra
+/// depth maps.
+#[derive(Clone, Debug, Default)]
+pub struct GameSlots {
+    /// Bindings must be 16 or above.
+    pub entries: Vec<wgpu::BindGroupLayoutEntry>,
+    /// WGSL declaring them, e.g. `@group(0) @binding(16) var<uniform> env: Env;`
+    /// plus any structs they use. Added to every shader composed for the view.
+    pub wgsl: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewCamera {
+    pub view: Mat4,
+    pub projection: Mat4,
+    pub eye: Vec3,
+}
+
+/// One view's part of a frame: its camera and this frame's clear colour
+/// (which may change every frame without remaking anything).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewFrame {
+    pub view: ViewId,
+    pub camera: ViewCamera,
+    pub clear: wgpu::Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameInput {
+    /// Seconds, as the game counts them (paused, slowed or captured).
+    pub time: f32,
+    pub frame: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Stage {
+    /// `encode`: own depth passes (shadow maps, press maps).
+    Shadow,
+    /// `encode`: compute passes (particles, bakes).
+    Compute,
+    /// `draw`, first in pass A: drawn behind everything, depth `Always`.
+    Background,
+    /// `draw`, pass A.
+    Opaque,
+    /// `draw`, pass A, after opaque geometry, at the far plane.
+    Sky,
+    /// `draw`, first in pass B, only when a scene copy was asked for: can
+    /// sample [`ViewTargets::scene_copy`] (refraction, see-through surfaces).
+    Refract,
+    /// `draw`, last scene stage: pass B when there is one, else pass A.
+    Transparent,
+    /// `encode`: on the resolved HDR texture, before the post chain.
+    Resolved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ViewId(pub(crate) u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FeatureId(pub(crate) u32);
+
+/// What every context offers about the view being drawn.
+#[derive(Clone, Copy)]
+pub struct ViewCtx<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub view: ViewId,
+    pub settings: &'a ViewSettings,
+    /// Target size in pixels, after scale and caps.
+    pub size: [u32; 2],
+    pub camera: &'a ViewCamera,
+    pub input: &'a FrameInput,
+    /// Group 0: starboard's frame entries plus the view's game slots.
+    pub frame_layout: &'a wgpu::BindGroupLayout,
+    pub frame_group: &'a wgpu::BindGroup,
+}
+impl ViewCtx<'_> {
+    /// What pipelines for this view must match; see [`crate::pipeline`].
+    pub fn pipeline_key(&self) -> crate::pipeline::PipelineKey {
+        crate::pipeline::PipelineKey::new(self.settings)
+    }
+}
+
+pub struct PrepareCtx<'a> {
+    pub view: ViewCtx<'a>,
+    pub(crate) scene_copy: &'a mut bool,
+}
+impl PrepareCtx<'_> {
+    /// Split the scene into passes A and B this frame (see the module docs).
+    pub fn request_scene_copy(&mut self) {
+        *self.scene_copy = true;
+    }
+}
+
+/// The view's targets, for passes a feature encodes itself.
+pub struct ViewTargets<'a> {
+    /// Resolved HDR colour.
+    pub hdr: &'a wgpu::TextureView,
+    pub hdr_texture: &'a wgpu::Texture,
+    /// Multisampled colour; None with one sample.
+    pub multisampled: Option<&'a wgpu::TextureView>,
+    /// Scene depth (multisampled with the view). Holds the scene only at
+    /// [`Stage::Resolved`] and only with `store_depth`.
+    pub depth: &'a wgpu::TextureView,
+    /// The scene as pass A left it, on frames that asked for a copy.
+    pub scene_copy: Option<&'a wgpu::TextureView>,
+}
+
+pub struct EncodeCtx<'a> {
+    pub view: ViewCtx<'a>,
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    pub targets: ViewTargets<'a>,
+}
+
+/// Drawing inside starboard's scene pass. Group 0 is already set.
+pub struct DrawCtx<'a> {
+    pub view: ViewCtx<'a>,
+    pub scene_copy: Option<&'a wgpu::TextureView>,
+}
+
+/// A game's rendering, registered on a view. Every method is optional.
+pub trait RenderFeature: Any {
+    fn prepare(&mut self, ctx: &mut PrepareCtx<'_>) -> Result<()> {
+        let _ = ctx;
+        Ok(())
+    }
+    /// Called at [`Stage::Shadow`], [`Stage::Compute`] and [`Stage::Resolved`].
+    fn encode(&mut self, stage: Stage, ctx: &mut EncodeCtx<'_>) -> Result<()> {
+        let _ = (stage, ctx);
+        Ok(())
+    }
+    /// Called at the drawing stages, inside starboard's pass. Pipelines must
+    /// match the view's formats, sample count and depth convention.
+    fn draw(&self, stage: Stage, pass: &mut wgpu::RenderPass<'_>, ctx: &DrawCtx<'_>) {
+        let _ = (stage, pass, ctx);
+    }
+    /// The view's targets were remade at a new size.
+    fn resize(&mut self, ctx: &ViewCtx<'_>) -> Result<()> {
+        let _ = ctx;
+        Ok(())
+    }
+}

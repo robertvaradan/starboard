@@ -1,0 +1,41 @@
+[package]
+name = "starboard-render"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Extensible wgpu render frame for games on starboard: views, stages, WGSL hooks and post steps"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertvaradan/starboard"
+
+[features]
+default = []
+# Cached and live depth views: orthographic and cube shadow maps.
+shadows = []
+# Opt-in post steps: bloom and a filmic curve with a grade hook.
+post = []
+# Opt-in standard distance fog, a ready `sb_fog` a view switches on.
+fog = []
+# A default sky for the `sb_sky` hook.
+sky = []
+
+[dependencies]
+starboard = { path = "../.." }
+anyhow = "1.0"
+bytemuck = { version = "1.24", features = ["derive"] }
+egui = "=0.33.3"
+eframe = { version = "=0.33.3", default-features = false, features = ["wgpu"] }
+glam = { version = "0.30", features = ["bytemuck"] }
+wgpu = { version = "=27.0.1", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wayland"] }
+wgpu = { version = "=27.0.1", default-features = false, features = ["vulkan", "metal"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "=27.0.1", default-features = false, features = ["webgpu"] }
+
+[dev-dependencies]
+naga = { version = "27.0.3", features = ["wgsl-in"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pollster = "0.4"

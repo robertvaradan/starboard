@@ -3,10 +3,7 @@
 The game-agnostic layer under a [wgpu](https://wgpu.rs) + [egui](https://egui.rs)
 game, so the same code runs in a native window and on a web page (WebGPU, one
 thread). It holds no physics or game rules: only the parts every game on this
-stack needs to start, save and be driven by tools. Shared rendering
-(`starboard-render`, `starboard-particles`) is in development on the
-[`render-api-stubs`](https://github.com/robertvaradan/starboard/tree/render-api-stubs)
-branch.
+stack needs to start, save, draw and be driven by tools.
 
 | Module | Natively | In the browser |
 | --- | --- | --- |
@@ -21,6 +18,16 @@ branch.
 | `msaa` | `supported_samples` lists the sample counts (1, 2, 4, 8) a device can draw a set of formats with; `nearest_samples` maps a wish onto one | same |
 | `view_size` | `ViewSize::target` turns a window's size into the size of the target a scene is drawn at: a scale (above or below 1), a GPU size limit and an optional line cap | same |
 | `capture` | `read_rgba8` reads a texture back as tightly packed RGBA bytes, `save_png` writes them, `capture_png` does both | — |
+
+Two more crates in this workspace draw. Games add their own look through
+their public API (stages, WGSL hooks, post steps) instead of patching them;
+see [docs/render-plan.md](docs/render-plan.md). Their API is stubbed for
+review.
+
+| Crate | What it holds |
+| --- | --- |
+| `starboard-render` | views (several per frame, each with its own formats, depth convention, sample count and size cap), stages a game's features draw in, group 0 with game slots, WGSL composing with replaceable `sb_fog`/`sb_light`/`sb_sky` hooks, post chains, camera maths and culling; features `shadows` (cached and live depth views), `fog` (opt-in standard fog), `post` (glow and filmic) and `sky` |
+| `starboard-particles` | GPU particles on top: a base (states, slot layouts, recipes, draws, weighted blended smoke), `oneshot` age-driven bursts and `continuous` emitters |
 
 ## Use
 

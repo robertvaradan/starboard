@@ -1,0 +1,22 @@
+[package]
+name = "starboard-particles"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "GPU particles on starboard-render: a base, one-shot bursts and continuous emitters"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertvaradan/starboard"
+
+[features]
+default = []
+# Age-driven bursts: every state a pure function of age (seekable).
+oneshot = []
+# Emitters over time: looping (stateless) and simulated (ring buffers).
+continuous = []
+
+[dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.24", features = ["derive"] }
+glam = { version = "0.30", features = ["bytemuck"] }
+starboard-render = { path = "../starboard-render" }
+wgpu = { version = "=27.0.1", default-features = false, features = ["std", "wgsl"] }
