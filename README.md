@@ -7,12 +7,14 @@ game on this stack needs to start, save and be driven by tools.
 
 | Module | Natively | In the browser |
 | --- | --- | --- |
-| `shell` | `wgpu_setup` picks Vulkan or Metal | `run` starts the app on a canvas; `page_args` turns `?a&b=c` into `--a --b c`; `show_progress` and `yield_to_page` drive a loading bar through long start-up work |
+| `shell` | `wgpu_setup` picks Vulkan or Metal | `run` starts the app on a canvas; `page_args` turns `?a&b=c` into `--a --b c`; `show_progress` and `yield_to_page` drive a loading bar through long start-up work; `page_files` hands over what `web/loader.js` downloaded |
 | `fs` | re-exports `std::fs` | the same API over an in-memory tree saved to IndexedDB; `mount` loads it, `save_error` tells when the browser could not store a change |
 | `time` | `Instant`, `SystemTime` | the same types, backed by `performance.now()` |
 | `headless` | runs an app with no window and saves screenshots | — |
 | `agent_bridge` | a loopback HTTP bridge with a token, for scripts and agents | — |
 | `widgets` | labels egui widgets so scripts can find and click them | same |
+| `pointer` | nothing (use egui's `CursorGrab`) | locks the pointer to the canvas and reports raw mouse movement, for mouse look |
+| `gpu_timer` | times a span of render passes with timestamp queries, read back without stalling | same, where the browser offers timestamp queries |
 
 ## Use
 
@@ -49,7 +51,37 @@ fn main() {
 ```
 
 The page needs a `<canvas id="game">` and an element `id="status"` for start-up
-errors. Build with `wasm-bindgen --target web`.
+errors.
+
+## Building for the browser
+
+`tools/build-web.sh` builds the wasm, runs `wasm-bindgen --target web`, and
+writes a folder to serve: the page, `starboard-loader.js` (from
+`web/loader.js`), the wasm and the game's files gzipped, and `build.json`,
+which lists every file with its size and a hash of its contents.
+
+```sh
+starboard=$(cargo metadata --format-version 1 \
+  | grep -o '"manifest_path":"[^"]*starboard[^"]*"' | head -1 \
+  | sed 's/"manifest_path":"//; s/Cargo.toml"$//; s/\\\\/\//g')
+bash "$starboard/tools/build-web.sh" --bin my-game --files assets --serve 8000
+```
+
+The page starts the game with the loader instead of importing the wasm itself:
+
+```html
+<div id="status"></div><div id="bar" data-label="Downloading"><div></div></div>
+<script type="module">
+  import { start } from "./starboard-loader.js";
+  start({ cache: "my-game" });
+</script>
+```
+
+It downloads everything at once behind one progress bar, unpacks it with
+`DecompressionStream`, and keeps it in the browser's Cache API under
+`path?v=hash`. A second visit downloads only `build.json`; a new build
+downloads only the files that changed, and drops the rest. The game reads
+its files with `shell::page_files().await`.
 
 ## The browser, in short
 

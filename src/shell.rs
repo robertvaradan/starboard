@@ -124,6 +124,32 @@ mod web {
         let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
     }
 
+    /// The files web/loader.js downloaded for the game, by path (without
+    /// ".gz"), once they have all arrived. `None` if the page didn't start
+    /// the game with the loader. A file that failed to download is absent.
+    pub async fn page_files() -> Option<std::collections::HashMap<String, Vec<u8>>> {
+        let window = web_sys::window()?;
+        let promise = js_sys::Reflect::get(&window, &"starboardFiles".into())
+            .ok()?
+            .dyn_into::<js_sys::Promise>()
+            .ok()?;
+        let files: js_sys::Object = wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .ok()?
+            .unchecked_into();
+        let mut out = std::collections::HashMap::new();
+        for key in js_sys::Object::keys(&files).iter() {
+            let Some(path) = key.as_string() else {
+                continue;
+            };
+            let bytes = js_sys::Reflect::get(&files, &key).ok();
+            if let Some(bytes) = bytes.and_then(|b| b.dyn_into::<js_sys::Uint8Array>().ok()) {
+                out.insert(path, bytes.to_vec());
+            }
+        }
+        Some(out)
+    }
+
     /// Runs the app on the canvas `canvas_id` until the page closes. Call
     /// from `main` on wasm; it returns at once and runs on the page's loop.
     pub fn run(
