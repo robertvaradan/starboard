@@ -499,7 +499,33 @@ fn looping_emitters_with_real_arithmetic_stay_within_ulps_of_the_mirror() {
     d.velocity = Vec3::new(0.3, 1.7, -0.9);
     d.spread = 0.6;
     d.drag = 1.3;
-    d.size = OverLife(vec![(0.0, 0.3), (0.2, 1.1), (0.7, 0.9), (1.0, 0.1)]);
+    // Eight keys each: the last ones are read through the loop too.
+    d.size = OverLife(vec![
+        (0.0, 0.3),
+        (0.1, 1.1),
+        (0.25, 0.7),
+        (0.4, 1.3),
+        (0.55, 0.2),
+        (0.7, 0.9),
+        (0.85, 0.5),
+        (1.0, 0.1),
+    ]);
+    d.color = OverLife(
+        (0..8)
+            .map(|k| {
+                let f = k as f32;
+                (
+                    f / 7.0,
+                    Vec4::new(
+                        f / 7.0,
+                        1.0 - f / 7.0,
+                        (f * 0.37).fract(),
+                        (f * 0.61).fract(),
+                    ),
+                )
+            })
+            .collect(),
+    );
     let placement = Vec3::new(0.7, 1.3, -2.1);
     let id = rig.add(program, d.clone(), placement);
     let e = mirror_gpu(&d);

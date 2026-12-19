@@ -201,7 +201,7 @@ pub enum Mode {
     Simulated,
 }
 
-/// Up to four (life fraction, value) keys, rising, linear between.
+/// Up to eight (life fraction, value) keys, rising, linear between.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverLife<T>(pub Vec<(f32, T)>);
 impl<T: Copy> OverLife<T> {
@@ -212,10 +212,10 @@ impl<T: Copy> OverLife<T> {
 }
 
 /// Most keys an [`OverLife`] holds.
-pub const MAX_KEYS: usize = 4;
+pub const MAX_KEYS: usize = 8;
 
 impl<T> OverLife<T> {
-    /// One to four keys, fractions in `0..=1` rising strictly.
+    /// One to eight keys, fractions in `0..=1` rising strictly.
     pub fn validate(&self, what: &str) -> Result<()> {
         let keys = &self.0;
         ensure!(!keys.is_empty(), "{what} over life has no keys");
@@ -528,7 +528,11 @@ mod tests {
         assert!(OverLife::constant(1.0f32).validate("Size").is_ok());
         let keys = |v: &[f32]| OverLife(v.iter().map(|&f| (f, 1.0f32)).collect());
         assert!(keys(&[0.0, 0.3, 0.6, 1.0]).validate("Size").is_ok());
-        assert!(keys(&[0.0, 0.2, 0.4, 0.6, 0.8]).validate("Size").is_err());
+        assert!(keys(&[0.0, 0.2, 0.4, 0.6, 0.8]).validate("Size").is_ok());
+        let eight: Vec<f32> = (0..8).map(|k| k as f32 / 8.0).collect();
+        assert!(keys(&eight).validate("Size").is_ok(), "eight keys");
+        let nine: Vec<f32> = (0..9).map(|k| k as f32 / 9.0).collect();
+        assert!(keys(&nine).validate("Size").is_err(), "nine keys");
         assert!(keys(&[]).validate("Size").is_err());
         assert!(keys(&[0.5, 0.5]).validate("Size").is_err());
         assert!(keys(&[0.6, 0.5]).validate("Size").is_err());

@@ -151,7 +151,7 @@ fn guard_the_continuous_text() {
     let text = [cw::EMITTER_BINDING, cw::HELPERS].concat();
     assert_eq!(
         fingerprint(&text),
-        14_459_526_746_366_688_478,
+        15_281_951_358_553_888_771,
         "{}",
         text.len()
     );
@@ -160,15 +160,21 @@ fn guard_the_continuous_text() {
 #[test]
 fn the_gpu_struct_is_the_wgsl_struct() {
     assert_eq!(size_of::<GpuEmitter>() as u64, EMITTER_BYTES);
-    // Offsets in 16-byte rows: shape, velocity, axis, life, timing, spawn,
-    // mode, size, size_at, colour x4, colour_at, counts.
+    // Offsets in bytes: the eight 16-byte rows (shape ... mode), then size,
+    // size_at, size_inv, colour, colour_at, colour_inv (eight keys each) and
+    // counts, accel, hit.
     let e = GpuEmitter::default();
     let base = &e as *const _ as usize;
     let at = |p: *const u8| p as usize - base;
-    assert_eq!(at(e.size.as_ptr().cast()), 8 * 16);
-    assert_eq!(at(e.color.as_ptr().cast()), 11 * 16);
-    assert_eq!(at(e.color_at.as_ptr().cast()), 15 * 16);
-    assert_eq!(at(e.counts.as_ptr().cast()), 17 * 16);
+    assert_eq!(at(e.size.as_ptr().cast()), 128);
+    assert_eq!(at(e.size_at.as_ptr().cast()), 160);
+    assert_eq!(at(e.size_inv.as_ptr().cast()), 192);
+    assert_eq!(at(e.color.as_ptr().cast()), 224);
+    assert_eq!(at(e.color_at.as_ptr().cast()), 352);
+    assert_eq!(at(e.color_inv.as_ptr().cast()), 384);
+    assert_eq!(at(e.counts.as_ptr().cast()), 416);
+    assert_eq!(at(e.accel.as_ptr().cast()), 432);
+    assert_eq!(at(e.hit.as_ptr().cast()), 448);
 }
 
 // ----- The CPU mirror -----
@@ -517,6 +523,52 @@ fn over_life_keys_interpolate_in_the_mirror() {
     let mut d = desc(Shape::Point);
     d.size = OverLife::constant(2.0);
     assert_eq!(r::size_over_life(&gpu(&d), 0.7), 2.0);
+}
+
+/// A zigzag of eight keys: size 0, 2, 0, 2 ... and colour whose alpha does
+/// the same, at the eighths.
+fn zigzag() -> EmitterDesc {
+    let mut d = desc(Shape::Point);
+    d.size = OverLife(
+        (0..8)
+            .map(|k| (k as f32 / 8.0, (k % 2) as f32 * 2.0))
+            .collect(),
+    );
+    d.color = OverLife(
+        (0..8)
+            .map(|k| {
+                (
+                    k as f32 / 8.0,
+                    Vec4::new(k as f32, 0.0, 0.0, (k % 2) as f32),
+                )
+            })
+            .collect(),
+    );
+    d
+}
+
+#[test]
+fn eight_keys_interpolate_in_the_mirror() {
+    let d = zigzag();
+    d.validate().unwrap();
+    let e = gpu(&d);
+    for k in 0..8 {
+        let at = k as f32 / 8.0;
+        assert_eq!(r::size_over_life(&e, at), (k % 2) as f32 * 2.0, "key {k}");
+        assert_eq!(r::color_over_life(&e, at).x, k as f32, "key {k}");
+        // Halfway to the next key.
+        if k < 7 {
+            let mid = at + 1.0 / 16.0;
+            assert!((r::size_over_life(&e, mid) - 1.0).abs() < 1e-6);
+            assert!((r::color_over_life(&e, mid).w - 0.5).abs() < 1e-6);
+        }
+    }
+    assert_eq!(
+        r::size_over_life(&e, 9.0),
+        2.0,
+        "held past the last key (7, odd)"
+    );
+    assert_eq!(r::color_over_life(&e, 9.0).x, 7.0);
 }
 
 #[test]

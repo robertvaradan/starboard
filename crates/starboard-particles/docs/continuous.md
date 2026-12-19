@@ -77,6 +77,15 @@ The standard recipe calls `sb_wind` and (when the description has
 `ground: Some(clearance)`) `sb_ground`. Without hooks the air is calm and
 the ground is far below.
 
+## Size, colour and alpha over life
+
+`size` and `color` take up to **eight** keys each (life fraction in `0..=1`,
+rising strictly, finite values), linear between keys and held at the ends.
+Colour and alpha are one track: the `w` of each colour key is the alpha, and
+it is used by the additive, alpha and smoke draws. A description with up to
+four keys gives the same states as before the limit rose: the keys are
+read by the same loop in the same order and unused keys are never touched.
+
 ## Gravity
 
 `EmitterDesc::acceleration` is a constant acceleration in m/s², in world

@@ -21,12 +21,12 @@ struct SbEmitter {
     recip: vec4<f32>,
     spawn: vec4<u32>,
     mode: vec4<u32>,
-    size: vec4<f32>,
-    size_at: vec4<f32>,
-    size_inv: vec4<f32>,
-    color: array<vec4<f32>, 4>,
-    color_at: vec4<f32>,
-    color_inv: vec4<f32>,
+    size: array<f32, 8>,
+    size_at: array<f32, 8>,
+    size_inv: array<f32, 8>,
+    color: array<vec4<f32>, 8>,
+    color_at: array<f32, 8>,
+    color_inv: array<f32, 8>,
     counts: vec4<u32>,
     accel: vec4<f32>,
     hit: vec4<f32>,
@@ -146,7 +146,7 @@ fn sb_loop_age(e: SbEmitter, local: u32, t: f32) -> vec3<f32> {
 // ----- Keys over a life fraction in 0..1, linear between keys -----
 fn sb_size_over_life(e: SbEmitter, life: f32) -> f32 {
     let n = e.counts.x;
-    if life <= e.size_at.x || n < 2u { return e.size.x; }
+    if life <= e.size_at[0] || n < 2u { return e.size[0]; }
     for (var k = 1u; k < n; k++) {
         let at = e.size_at[k];
         if life <= at {
@@ -159,7 +159,7 @@ fn sb_size_over_life(e: SbEmitter, life: f32) -> f32 {
 fn sb_color_over_life(e: SbEmitter, life: f32) -> vec4<f32> {
     var c = e.color;
     let n = e.counts.y;
-    if life <= e.color_at.x || n < 2u { return c[0]; }
+    if life <= e.color_at[0] || n < 2u { return c[0]; }
     for (var k = 1u; k < n; k++) {
         let at = e.color_at[k];
         if life <= at {

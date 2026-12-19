@@ -4,7 +4,7 @@ use super::desc::{EmitterDesc, GroundHit, Mode, Shape};
 use bytemuck::{Pod, Zeroable};
 
 /// Bytes per emitter (`SbEmitter`).
-pub const EMITTER_BYTES: u64 = 320;
+pub const EMITTER_BYTES: u64 = 464;
 /// `SB_EMIT_GROUND`: keep particles above `sb_ground`.
 pub const EMIT_GROUND: u32 = 1;
 /// `SB_EMIT_RESET`: this frame, every slot of the emitter starts empty.
@@ -46,13 +46,16 @@ pub struct GpuEmitter {
     /// Mode (0 looping, 1 simulated), fog kind, particles spawned so far,
     /// what a particle does at the ground (`HIT_*`).
     pub mode: [u32; 4],
-    pub size: [f32; 4],
-    pub size_at: [f32; 4],
+    /// Up to eight sizes over life and their life fractions (rising).
+    pub size: [f32; 8],
+    pub size_at: [f32; 8],
     /// 1 / the distance between neighbouring size keys' fractions.
-    pub size_inv: [f32; 4],
-    pub color: [[f32; 4]; 4],
-    pub color_at: [f32; 4],
-    pub color_inv: [f32; 4],
+    pub size_inv: [f32; 8],
+    /// Up to eight linear rgba over life (colour and alpha are one track),
+    /// their fractions and the same inverse spans.
+    pub color: [[f32; 4]; 8],
+    pub color_at: [f32; 8],
+    pub color_inv: [f32; 8],
     /// Size keys, colour keys, flags (`EMIT_*`), 0.
     pub counts: [u32; 4],
     /// Acceleration xyz (world space, m/s²), 0.
@@ -80,20 +83,20 @@ impl GpuEmitter {
         } else {
             [0.0; 4]
         };
-        let mut size = [0.0; 4];
-        let mut size_at = [0.0; 4];
+        let mut size = [0.0; 8];
+        let mut size_at = [0.0; 8];
         for (k, (at, value)) in desc.size.0.iter().enumerate() {
             size[k] = *value;
             size_at[k] = *at;
         }
-        let mut color = [[0.0; 4]; 4];
-        let mut color_at = [0.0; 4];
+        let mut color = [[0.0; 4]; 8];
+        let mut color_at = [0.0; 8];
         for (k, (at, value)) in desc.color.0.iter().enumerate() {
             color[k] = value.to_array();
             color_at[k] = *at;
         }
-        let spans = |at: &[f32; 4], n: usize| {
-            let mut inv = [0.0; 4];
+        let spans = |at: &[f32; 8], n: usize| {
+            let mut inv = [0.0; 8];
             for k in 1..n {
                 inv[k - 1] = 1.0 / (at[k] - at[k - 1]);
             }

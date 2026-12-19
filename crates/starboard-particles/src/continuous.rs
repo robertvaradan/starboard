@@ -61,12 +61,12 @@
 //!     recip: vec4<f32>,          // 1/period, 1/slots in use, 1/particles due this frame (simulated), 0
 //!     spawn: vec4<u32>,          // seed, slots in use, ring head and particles due this frame (simulated)
 //!     mode: vec4<u32>,           // mode (0 looping, 1 simulated), fog kind, particles spawned so far (simulated), ground hit (SB_HIT_*)
-//!     size: vec4<f32>,           // up to four sizes (m) over life
-//!     size_at: vec4<f32>,        // their life fractions, rising
-//!     size_inv: vec4<f32>,       // 1 / (size_at[k+1] - size_at[k])
-//!     color: array<vec4<f32>, 4>,// up to four linear rgba over life
-//!     color_at: vec4<f32>,
-//!     color_inv: vec4<f32>,      // the same for colour
+//!     size: array<f32, 8>,       // up to eight sizes (m) over life
+//!     size_at: array<f32, 8>,    // their life fractions, rising
+//!     size_inv: array<f32, 8>,   // 1 / (size_at[k+1] - size_at[k])
+//!     color: array<vec4<f32>, 8>,// up to eight linear rgba over life (alpha is the w of the same track)
+//!     color_at: array<f32, 8>,
+//!     color_inv: array<f32, 8>,  // the same for colour
 //!     counts: vec4<u32>,         // size keys, colour keys, flags (SB_EMIT_*), 0
 //!     accel: vec4<f32>,          // acceleration xyz (m/s², world space), 0
 //!     hit: vec4<f32>,            // ground friction (1/s), 1 / fade seconds (0: none), 0, 0
@@ -250,7 +250,7 @@ impl Emitters {
     }
 
     /// Takes the slots `desc` needs and places the emitter. Fails when the
-    /// slots or emitter capacity run out, or `desc` is invalid (over four
+    /// slots or emitter capacity run out, or `desc` is invalid (over eight
     /// keys, a keyed rate in looping mode, a bad range, more slots than
     /// `program` has per instance). Nothing is taken on failure.
     pub fn add(
