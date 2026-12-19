@@ -21,6 +21,11 @@ pub struct Prelude {
     /// What `starboard_render::wgsl::compose` gives for the view, with the
     /// library modules the particles ask for and no game source.
     pub wgsl: String,
+    /// The same with the core's `Camera` module included (`sb_linear_depth`,
+    /// `sb_depth_is_far`), for the draws that ask to be soft. A view's game
+    /// slots and hooks are the same; only the module list differs, so
+    /// draws that do not ask for it are untouched.
+    pub camera_wgsl: String,
 }
 impl Prelude {
     /// The core's group 0 for a view: its frame layout and the composed text
@@ -31,9 +36,12 @@ impl Prelude {
         hooks: &Hooks,
         modules: &[Module],
     ) -> Self {
+        let mut with_camera = modules.to_vec();
+        with_camera.push(Module::Camera);
         Self {
             layout: frame_layout.clone(),
             wgsl: compose(view_slots, hooks, modules, ""),
+            camera_wgsl: compose(view_slots, hooks, &with_camera, ""),
         }
     }
 }

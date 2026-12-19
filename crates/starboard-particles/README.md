@@ -7,6 +7,7 @@ GPU particles on top of `starboard-render`.
   group 0 and hooks), instanced draws, and weighted blended smoke as a post step.
   A `RenderFeature`: add it to a view, queue instances, and the view's frame runs
   the programs and draws them.
+  Draws may opt in to soft edges against the scene depth (`DrawRecipe::soft`).
 - **`oneshot`** (feature): age-driven bursts. Every state is a pure function of the
   burst's age, so replay, seeking and slow motion need no saved GPU state.
 - **`continuous`** (feature): emitters over time (looping and simulated).

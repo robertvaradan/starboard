@@ -66,6 +66,21 @@
 //! `Stage::Compute` and draws at the stages the draws name. The camera basis
 //! (`sb_view_right()`, `sb_view_up()`, `sb_view_forward()`) is the base's
 //! own uniform, written in `prepare`.
+//!
+//! # Soft particles
+//!
+//! A draw may opt in to fading by the gap between its depth and the
+//! scene's ([`DrawRecipe::soft`], see [`Soft`]): `sb_soft(position)` in its
+//! fragment shader gives a factor from 0 at the surface it meets to 1 `fade`
+//! metres in front, to multiply into its alpha. It is a pure function of the
+//! particle's view depth, the scene's and the distance
+//! ([`reference::soft_fade`] mirrors it), with the core's depth helpers, so
+//! both depth conventions work; with MSAA it reads sample 0 of the scene
+//! depth. Soft smoke reads the view's stored depth in [`SmokeResolve`] and
+//! works as is. Soft additive and alpha draws need a sampleable scene depth
+//! from the host ([`Particles::set_scene_depth`]), because the core does not
+//! give features one inside the scene pass. A draw that does not opt in is
+//! unchanged, byte for byte.
 mod alloc;
 mod gpu;
 mod layout;
@@ -179,6 +194,42 @@ pub struct DrawRecipe {
     /// Faces to cull: the usual choice is `Some(Back)` for solid things and
     /// None for flat ones. [`DrawRecipe::new`] picks by blend mode.
     pub cull: Option<wgpu::Face>,
+    /// Opt-in soft edges against the scene depth; see [`Soft`]. `None`
+    /// (what [`DrawRecipe::new`] gives) changes nothing about the draw.
+    pub soft: Option<Soft>,
+}
+
+/// Soft particles: the draw may fade by the gap between its own view depth
+/// and the scene's, so steam and vapour show no hard line where they meet
+/// the ground or a wall.
+///
+/// Set on a [`Blend::Additive`], [`Blend::Alpha`] or [`Blend::Smoke`] draw
+/// (never one that writes depth). The draw's WGSL then has
+/// `sb_soft(position: vec4<f32>) -> f32`, to be called in the fragment
+/// shader with its `@builtin(position)`, and multiplied into its alpha:
+///
+/// ```text
+/// fn sb_soft_fade(particle_depth: f32, scene_depth: f32, fade: f32) -> f32 {
+///     return clamp((scene_depth - particle_depth) / fade, 0.0, 1.0);
+/// }
+/// ```
+///
+/// Depths are the core's `sb_linear_depth` (distance along the view axis,
+/// in metres, for either depth convention), the scene's read from the scene
+/// depth texture at the fragment's pixel (sample 0 with MSAA). Where nothing
+/// was drawn (`sb_depth_is_far`) the fade is 1. [`reference::soft_fade`]
+/// is the CPU mirror.
+///
+/// The scene depth is bound at group 1 binding 3 of a soft draw. Smoke gets
+/// it from the view's stored depth (needs `store_depth`, as smoke does
+/// anyway). Additive and alpha draws need a sampleable depth the host gives
+/// with [`Particles::set_scene_depth`]: the core does not hand features one
+/// inside the scene pass yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Soft {
+    /// Metres over which the particle fades in from the surface it meets:
+    /// fully faded at the surface, fully visible `fade` metres in front.
+    pub fade: f32,
 }
 impl DrawRecipe {
     /// A draw with the usual culling for its blend mode: back faces of
@@ -202,6 +253,7 @@ impl DrawRecipe {
                 Blend::Opaque | Blend::Smoke => Some(wgpu::Face::Back),
                 Blend::Additive | Blend::Alpha => None,
             },
+            soft: None,
         }
     }
 }

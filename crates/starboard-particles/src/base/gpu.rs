@@ -103,12 +103,52 @@ struct Program {
 pub(crate) struct Draw {
     program: ProgramId,
     recipe: DrawRecipe,
+    options: ProgramOptions,
     shader: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
-    group: wgpu::BindGroup,
+    /// Group 1. A soft draw has none until a scene depth is bound to it.
+    group: Option<wgpu::BindGroup>,
+    group_layout: wgpu::BindGroupLayout,
+    /// What group 1 binds besides the scene depth.
+    buffers: Vec<(u32, wgpu::Buffer)>,
     mesh: Mesh,
 }
+impl Draw {
+    fn is_soft(&self) -> bool {
+        self.recipe.soft.is_some()
+    }
+
+    /// Group 1 with the buffers and, for a soft draw, the scene depth.
+    fn make_group(
+        &self,
+        device: &wgpu::Device,
+        scene_depth: Option<&wgpu::TextureView>,
+    ) -> wgpu::BindGroup {
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = self
+            .buffers
+            .iter()
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding: *binding,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        if let Some(depth) = scene_depth {
+            entries.push(wgpu::BindGroupEntry {
+                binding: SOFT_DEPTH_BINDING,
+                resource: wgpu::BindingResource::TextureView(depth),
+            });
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle draw"),
+            layout: &self.group_layout,
+            entries: &entries,
+        })
+    }
+}
+
+/// Group 1 binding of a soft draw's scene depth texture.
+const SOFT_DEPTH_BINDING: u32 = 3;
 
 /// Instances of one program queued for one dispatch.
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +182,29 @@ impl Shared {
             })
     }
 
+    /// Gives the soft draws a scene depth to read: those of the smoke
+    /// (`smoke`) or the others.
+    pub(crate) fn bind_depth(
+        &mut self,
+        device: &wgpu::Device,
+        depth: &wgpu::TextureView,
+        smoke: bool,
+    ) {
+        for draw in &mut self.draws {
+            if draw.is_soft() && (draw.recipe.blend == Blend::Smoke) == smoke {
+                draw.group = Some(draw.make_group(device, Some(depth)));
+            }
+        }
+    }
+
+    /// The name of a soft draw (not smoke) that has no scene depth yet.
+    fn unbound_soft(&self) -> Option<&str> {
+        self.draws
+            .iter()
+            .find(|d| d.is_soft() && d.recipe.blend != Blend::Smoke && d.group.is_none())
+            .map(|d| d.recipe.name.as_str())
+    }
+
     /// Draws every non-smoke draw of `stage`, or (`None`) every smoke draw.
     pub(crate) fn draw(
         &self,
@@ -156,6 +219,9 @@ impl Shared {
             Some(stage) => d.recipe.stage == stage && d.recipe.blend != Blend::Smoke,
             None => d.recipe.blend == Blend::Smoke,
         }) {
+            let Some(group) = &draw.group else {
+                continue;
+            };
             let slots = draw.recipe.range.end - draw.recipe.range.start;
             let mut first = true;
             for batch in self.submitted.iter().filter(|b| b.program == draw.program) {
@@ -164,7 +230,7 @@ impl Shared {
                     if let Some(group) = frame_group {
                         pass.set_bind_group(0, group, &[]);
                     }
-                    pass.set_bind_group(1, &draw.group, &[]);
+                    pass.set_bind_group(1, group, &[]);
                     if let Some(group) = &self.slots_group {
                         pass.set_bind_group(2, group, &[]);
                     }
@@ -210,6 +276,8 @@ pub struct Particles {
     pending: Vec<Batch>,
     cursor: u32,
     shared: Rc<RefCell<Shared>>,
+    /// The view's size as of the last `resize`.
+    size: Option<[u32; 2]>,
 }
 
 impl Particles {
@@ -365,6 +433,7 @@ impl Particles {
             pending: Vec::new(),
             cursor: 0,
             shared: Rc::new(RefCell::new(shared)),
+            size: None,
         })
     }
 
@@ -495,6 +564,30 @@ impl Particles {
         mesh: Mesh,
         options: ProgramOptions,
     ) -> Result<()> {
+        let draw = self.make_draw(program, draw, mesh, options)?;
+        self.shared.borrow_mut().draws.push(draw);
+        Ok(())
+    }
+
+    /// Gives the soft [`Blend::Additive`] and [`Blend::Alpha`] draws the
+    /// scene depth they read (see [`super::Soft`]): a sampleable texture of
+    /// the view's depth format, size and sample count, which must not be an
+    /// attachment of the pass the draws run in. Call it again when the view
+    /// is resized (a resize drops the binding). Smoke draws read the view's
+    /// stored depth in [`SmokeResolve`] and need nothing.
+    pub fn set_scene_depth(&mut self, depth: &wgpu::TextureView) {
+        self.shared
+            .borrow_mut()
+            .bind_depth(&self.device, depth, false);
+    }
+
+    fn make_draw(
+        &self,
+        program: ProgramId,
+        draw: DrawRecipe,
+        mesh: Mesh,
+        options: ProgramOptions,
+    ) -> Result<Draw> {
         let program_slots = self.program(program)?.slots;
         check_bindings(&options, false)?;
         ensure!(
@@ -503,13 +596,19 @@ impl Particles {
             draw.name,
             draw.vertex_layouts.len()
         );
-        let source = wgsl::compose_draw(
-            &self.prelude.wgsl,
+        let soft = draw.soft.is_some();
+        let source = wgsl::compose_draw_for(
+            if soft {
+                &self.prelude.camera_wgsl
+            } else {
+                &self.prelude.wgsl
+            },
             &self.slots,
             &self.hooks,
             &options,
             &draw,
             program_slots,
+            self.key.samples,
         )?;
         wgsl::validate(&source).with_context(|| format!("Composed draw `{}`", draw.name))?;
         let stages = wgpu::ShaderStages::VERTEX_FRAGMENT;
@@ -519,35 +618,35 @@ impl Particles {
             axes_entry(stages),
         ];
         entries.extend(options.bindings.iter().map(|b| layout_entry(b, stages)));
+        if soft {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: SOFT_DEPTH_BINDING,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: self.key.samples > 1,
+                },
+                count: None,
+            });
+        }
         let group_layout = self
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("particle draw"),
                 entries: &entries,
             });
-        let mut group_entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: self.states.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: self.instances.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: self.axes.as_entire_binding(),
-            },
+        let mut buffers = vec![
+            (0, self.states.clone()),
+            (1, self.instances.clone()),
+            (4, self.axes.clone()),
         ];
-        group_entries.extend(options.bindings.iter().map(|b| wgpu::BindGroupEntry {
-            binding: b.binding,
-            resource: b.buffer.as_entire_binding(),
-        }));
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("particle draw"),
-            layout: &group_layout,
-            entries: &group_entries,
-        });
+        buffers.extend(
+            options
+                .bindings
+                .iter()
+                .map(|b| (b.binding, b.buffer.clone())),
+        );
         let shader = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -564,16 +663,22 @@ impl Particles {
                 push_constant_ranges: &[],
             });
         let pipeline = render_pipeline(&self.device, &self.key, &draw, &shader, &layout);
-        self.shared.borrow_mut().draws.push(Draw {
+        let mut made = Draw {
             program,
             recipe: draw,
+            options,
             shader,
             layout,
             pipeline,
-            group,
+            group: None,
+            group_layout,
+            buffers,
             mesh,
-        });
-        Ok(())
+        };
+        if !soft {
+            made.group = Some(made.make_group(&self.device, None));
+        }
+        Ok(made)
     }
 
     /// Swaps the resources behind the game's group 2 (the layout stays).
@@ -807,20 +912,38 @@ impl Particles {
 
     /// Remakes the draws' pipelines for a view whose formats, sample count
     /// or depth direction changed. A view's frame does this in `resize`.
-    pub fn retarget(&mut self, key: PipelineKey) {
+    /// Soft draws are composed again (their scene depth texture depends on
+    /// the sample count); they need their depth bound again.
+    pub fn retarget(&mut self, key: PipelineKey) -> Result<()> {
         if key == self.key {
-            return;
+            return Ok(());
         }
         self.key = key;
-        for draw in &mut self.shared.borrow_mut().draws {
-            draw.pipeline = render_pipeline(
-                &self.device,
-                &self.key,
-                &draw.recipe,
-                &draw.shader,
-                &draw.layout,
-            );
+        let draws = std::mem::take(&mut self.shared.borrow_mut().draws);
+        let mut remade = Vec::with_capacity(draws.len());
+        for mut draw in draws {
+            if draw.is_soft() {
+                let Draw {
+                    program,
+                    recipe,
+                    mesh,
+                    options,
+                    ..
+                } = draw;
+                remade.push(self.make_draw(program, recipe, mesh, options)?);
+            } else {
+                draw.pipeline = render_pipeline(
+                    &self.device,
+                    &self.key,
+                    &draw.recipe,
+                    &draw.shader,
+                    &draw.layout,
+                );
+                remade.push(draw);
+            }
         }
+        self.shared.borrow_mut().draws = remade;
+        Ok(())
     }
 }
 
@@ -828,7 +951,16 @@ impl RenderFeature for Particles {
     /// Keeps the view's frame group for the smoke step and writes the
     /// camera basis.
     fn prepare(&mut self, ctx: &mut PrepareCtx<'_>) -> Result<()> {
-        self.shared.borrow_mut().frame_group = Some(ctx.view.frame_group.clone());
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.frame_group = Some(ctx.view.frame_group.clone());
+            if let Some(name) = shared.unbound_soft() {
+                bail!(
+                    "Soft draw `{name}` has no scene depth: call Particles::set_scene_depth \
+                     with a sampleable depth of the view's size (again after a resize)"
+                );
+            }
+        }
         let camera = ctx.view.camera;
         self.set_view(ctx.view.queue, camera.projection * camera.view)
     }
@@ -847,7 +979,17 @@ impl RenderFeature for Particles {
     }
 
     fn resize(&mut self, ctx: &ViewCtx<'_>) -> Result<()> {
-        self.retarget(ctx.pipeline_key());
+        self.retarget(ctx.pipeline_key())?;
+        // The view's targets were remade at another size: a depth bound for
+        // the old one is stale (smoke rebinds its own every frame).
+        if self.size.is_some_and(|size| size != ctx.size) {
+            for draw in &mut self.shared.borrow_mut().draws {
+                if draw.is_soft() && draw.recipe.blend != Blend::Smoke {
+                    draw.group = None;
+                }
+            }
+        }
+        self.size = Some(ctx.size);
         Ok(())
     }
 }

@@ -290,13 +290,16 @@ impl PostStep for SmokeResolve {
         Ok(())
     }
     fn encode(&mut self, ctx: &mut PostCtx<'_>) -> Result<()> {
-        let shared = self.shared.borrow();
-        if !shared.has_smoke() {
+        if !self.shared.borrow().has_smoke() {
             return Ok(());
         }
         let depth = ctx
             .depth
             .context("Smoke needs the scene depth: make the view with store_depth")?;
+        // Soft smoke reads the stored depth, which this pass attaches
+        // read-only: bound anew each frame, as the view may remake it.
+        self.shared.borrow_mut().bind_depth(ctx.device, depth, true);
+        let shared = self.shared.borrow();
         let frame_group = shared
             .frame_group
             .as_ref()

@@ -1,6 +1,6 @@
 //! Text-level tests: every composed shader validates with naga, and the
 //! generated text is fingerprinted. No GPU needed.
-use super::wgsl::{self, compose_draw, compose_program, fingerprint};
+use super::wgsl::{self, compose_draw, compose_draw_for, compose_program, fingerprint};
 use super::*;
 use starboard_render::GameSlots;
 use starboard_render::wgsl::{HookSource, Hooks, Module, compose};
@@ -389,6 +389,160 @@ fn guard_draw_helpers() {
     assert_eq!(
         fingerprint(&text),
         0xd6dd_46d7_d0cf_97ab,
+        "{:#018x}",
+        fingerprint(&text)
+    );
+}
+
+#[test]
+fn guard_unchanged_draws() {
+    // The whole composed text of draws that do not ask for anything new, for
+    // every blend mode, after an empty prelude: adding options to the base
+    // must leave these byte-identical.
+    let layout = aftermath_layout();
+    let mut text = String::new();
+    for blend in [Blend::Opaque, Blend::Additive, Blend::Alpha, Blend::Smoke] {
+        let draw = DrawRecipe::new(
+            "puff",
+            vec![],
+            &draw_wgsl("puff", blend == Blend::Smoke),
+            blend,
+            starboard_render::Stage::Transparent,
+            layout.get("smoke").unwrap(),
+        );
+        text.push_str(
+            &compose_draw(
+                "",
+                &ParticleSlots::default(),
+                &ParticleHooks::default(),
+                &ProgramOptions::default(),
+                &draw,
+                layout.slots(),
+            )
+            .unwrap(),
+        );
+    }
+    assert_eq!(
+        fingerprint(&text),
+        0x8a03_7ba7_d75b_6d3b,
+        "{:#018x}",
+        fingerprint(&text)
+    );
+}
+
+// ----- Soft particles -----
+
+fn soft_draw(blend: Blend, fade: f32) -> DrawRecipe {
+    let layout = aftermath_layout();
+    // The fragment shader multiplies its alpha by the fade.
+    let wgsl = draw_wgsl("puff", blend == Blend::Smoke)
+        .replace("v.color.a", "v.color.a * sb_soft(v.clip)");
+    let mut draw = DrawRecipe::new(
+        "puff",
+        vec![],
+        &wgsl,
+        blend,
+        starboard_render::Stage::Transparent,
+        layout.get("smoke").unwrap(),
+    );
+    draw.soft = Some(Soft { fade });
+    draw
+}
+
+fn compose_soft(draw: &DrawRecipe, samples: u32) -> anyhow::Result<String> {
+    compose_draw_for(
+        &core_prelude(&Hooks::default(), &[Module::Camera]),
+        &ParticleSlots::default(),
+        &ParticleHooks::default(),
+        &ProgramOptions::default(),
+        draw,
+        aftermath_layout().slots(),
+        samples,
+    )
+}
+
+#[test]
+fn soft_draws_validate_for_each_blend_mode_and_sample_count() {
+    for blend in [Blend::Additive, Blend::Alpha, Blend::Smoke] {
+        for samples in [1, 4] {
+            let source = compose_soft(&soft_draw(blend, 0.5), samples)
+                .unwrap_or_else(|e| panic!("{blend:?} x{samples}: {e:#}"));
+            wgsl::validate(&source).unwrap_or_else(|e| panic!("{blend:?} x{samples}: {e:#}"));
+            let texture = if samples > 1 {
+                "var sb_scene_depth: texture_depth_multisampled_2d;"
+            } else {
+                "var sb_scene_depth: texture_depth_2d;"
+            };
+            assert!(source.contains(texture), "{blend:?} x{samples}");
+            assert!(source.contains("const SB_SOFT_FADE: f32 = 0.5;"));
+        }
+    }
+}
+
+#[test]
+fn soft_needs_a_draw_that_does_not_write_depth_and_a_positive_fade() {
+    let opaque = soft_draw(Blend::Opaque, 0.5);
+    let error = compose_soft(&opaque, 1).unwrap_err();
+    assert!(error.to_string().contains("opaque"), "{error:#}");
+    for fade in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(
+            compose_soft(&soft_draw(Blend::Additive, fade), 1).is_err(),
+            "fade {fade}"
+        );
+    }
+}
+
+#[test]
+fn a_draw_that_is_not_soft_does_not_see_the_option() {
+    let layout = aftermath_layout();
+    for blend in [Blend::Opaque, Blend::Additive, Blend::Alpha, Blend::Smoke] {
+        let draw = DrawRecipe::new(
+            "puff",
+            vec![],
+            &draw_wgsl("puff", blend == Blend::Smoke),
+            blend,
+            starboard_render::Stage::Transparent,
+            layout.get("smoke").unwrap(),
+        );
+        assert!(draw.soft.is_none());
+        let compose = |samples| {
+            compose_draw_for(
+                &prelude(),
+                &ParticleSlots::default(),
+                &ParticleHooks::default(),
+                &ProgramOptions::default(),
+                &draw,
+                layout.slots(),
+                samples,
+            )
+            .unwrap()
+        };
+        let plain = compose(1);
+        assert_eq!(plain, compose(4), "samples do not touch a hard draw");
+        assert!(!plain.contains("sb_scene_depth") && !plain.contains("sb_soft"));
+        let old = compose_draw(
+            &prelude(),
+            &ParticleSlots::default(),
+            &ParticleHooks::default(),
+            &ProgramOptions::default(),
+            &draw,
+            layout.slots(),
+        )
+        .unwrap();
+        assert_eq!(plain, old);
+    }
+}
+
+#[test]
+fn guard_soft_helpers() {
+    let text = [
+        wgsl::soft_helpers(0.5, false),
+        wgsl::soft_helpers(2.0, true),
+    ]
+    .concat();
+    assert_eq!(
+        fingerprint(&text),
+        0x83ba_3f6d_cead_c11e,
         "{:#018x}",
         fingerprint(&text)
     );

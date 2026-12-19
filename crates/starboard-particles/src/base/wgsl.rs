@@ -297,6 +297,22 @@ pub fn compose_draw(
     draw: &DrawRecipe,
     program_slots: u32,
 ) -> Result<String> {
+    compose_draw_for(prelude, slots, hooks, options, draw, program_slots, 1)
+}
+
+/// [`compose_draw`] for a view of `samples` samples, which a soft draw's
+/// scene-depth texture type depends on (multisampled or not). Draws that are
+/// not soft do not depend on it. A soft draw's `prelude` must include the
+/// core's `Camera` module (`Prelude::camera_wgsl`).
+pub fn compose_draw_for(
+    prelude: &str,
+    slots: &ParticleSlots,
+    hooks: &ParticleHooks,
+    options: &ProgramOptions,
+    draw: &DrawRecipe,
+    program_slots: u32,
+    samples: u32,
+) -> Result<String> {
     ensure!(
         draw.range.start < draw.range.end && draw.range.end <= program_slots,
         "Draw `{}` covers slots {:?}, outside the program's {program_slots}",
@@ -306,11 +322,58 @@ pub fn compose_draw(
     let mut out = String::from(prelude);
     body(&mut out, RENDER_BINDINGS, options, slots, hooks, false);
     out.push_str(&draw_helpers(&draw.range));
+    if let Some(soft) = draw.soft {
+        ensure!(
+            draw.blend != super::Blend::Opaque,
+            "Draw `{}` is opaque and writes depth: only additive, alpha and smoke draws can be soft",
+            draw.name
+        );
+        ensure!(
+            soft.fade.is_finite() && soft.fade > 0.0,
+            "Draw `{}` has a soft fade of {} m; it must be above zero",
+            draw.name,
+            soft.fade
+        );
+        out.push_str(&soft_helpers(soft.fade, samples > 1));
+    }
     out.push_str(&draw.wgsl);
     if !draw.wgsl.ends_with('\n') {
         out.push('\n');
     }
     Ok(out)
+}
+
+/// What a soft draw gets (see [`super::Soft`]): the scene depth texture at
+/// group 1 binding 3 and `sb_soft`. The core's `sb_linear_depth` and
+/// `sb_depth_is_far` come from the prelude's `Camera` module.
+pub fn soft_helpers(fade: f32, multisampled: bool) -> String {
+    let texture = if multisampled {
+        "texture_depth_multisampled_2d"
+    } else {
+        "texture_depth_2d"
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "@group(1) @binding(3) var sb_scene_depth: {texture};");
+    let _ = writeln!(out, "const SB_SOFT_FADE: f32 = {fade:?};");
+    out.push_str(
+        "\
+// 0 at the surface (or behind it), 1 at `fade` metres in front of it.
+// Both depths are view distances (sb_linear_depth).
+fn sb_soft_fade(particle_depth: f32, scene_depth: f32, fade: f32) -> f32 {
+    return clamp((scene_depth - particle_depth) / fade, 0.0, 1.0);
+}
+// The fade for a fragment: pass its @builtin(position). Reads sample 0 of
+// the scene depth at its pixel; 1 where nothing was drawn.
+fn sb_soft(position: vec4<f32>) -> f32 {
+    let scene = textureLoad(sb_scene_depth, vec2<i32>(position.xy), 0);
+    if (sb_depth_is_far(scene)) {
+        return 1.0;
+    }
+    return sb_soft_fade(sb_linear_depth(position.z), sb_linear_depth(scene), SB_SOFT_FADE);
+}
+",
+    );
+    out
 }
 
 /// The window constants and helpers a draw's WGSL may use.

@@ -8,8 +8,8 @@ use eframe::egui_wgpu;
 use glam::{Mat4, Vec3};
 use starboard_render::wgsl::{HookSource, Hooks};
 use starboard_render::{
-    FeatureId, FrameInput, GameSlots, Output, Renderer, Stage, ViewCamera, ViewFrame, ViewId,
-    ViewSettings,
+    DepthConvention, FeatureId, FrameInput, GameSlots, Output, Renderer, Stage, ViewCamera,
+    ViewFrame, ViewId, ViewSettings,
 };
 use wgpu::util::DeviceExt as _;
 
@@ -64,6 +64,7 @@ pub(crate) struct Rig {
     view: ViewId,
     id: FeatureId,
     frames: u64,
+    pub(crate) camera: ViewCamera,
 }
 
 const SIZE: u32 = 64;
@@ -105,6 +106,11 @@ impl Rig {
             view,
             id,
             frames: 0,
+            camera: ViewCamera {
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                eye: Vec3::ZERO,
+            },
         }
     }
 
@@ -132,11 +138,7 @@ impl Rig {
                 },
                 &[ViewFrame {
                     view: self.view,
-                    camera: ViewCamera {
-                        view: Mat4::IDENTITY,
-                        projection: Mat4::IDENTITY,
-                        eye: Vec3::ZERO,
-                    },
+                    camera: self.camera,
                     clear: wgpu::Color::BLACK,
                 }],
                 &mut self.g.egui,
@@ -918,4 +920,341 @@ fn smoke_without_stored_depth_is_an_error_not_a_silent_skip() {
     );
     let error = result.unwrap_err();
     assert!(format!("{error:#}").contains("store_depth"), "{error:#}");
+}
+
+// ----- Soft particles -----
+
+const SOFT_VERTEX: &str = "
+struct Vertex { @location(0) position: vec3<f32> };
+struct Out { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(flat) color: vec4<f32> };
+struct SmokeOut { @location(0) accumulation: vec4<f32>, @location(1) reveal: vec4<f32> };
+@vertex fn vs_puff(v: Vertex, @builtin(instance_index) i: u32) -> Out {
+    var o: Out; let s = sb_draw_state(i);
+    o.clip = sb_frame.view_projection * (s.transform * vec4(v.position, 1.0)); o.color = s.color;
+    return o;
+}
+";
+
+/// The soft test scene, in view space (the camera is the identity looking
+/// down -z): an opaque red wall across the view at 4 m, and a white quad
+/// through its centre, tilted 45 degrees about x so that its lower half is in
+/// front of the wall and its upper half behind it.
+const WALL: &str = "
+fn wall_update(i: SbInstance, local: u32, slot: u32) {
+    sb_write(slot, mat4x4(vec4(6.0, 0.0, 0.0, 0.0), vec4(0.0, 6.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0),
+        vec4(0.0, 0.0, -4.0, 1.0)), vec4(1.0, 0.0, 0.0, 1.0), vec4(0.0));
+}";
+const PUFF: &str = "
+fn puff_update(i: SbInstance, local: u32, slot: u32) {
+    sb_write(slot, mat4x4(vec4(1.5, 0.0, 0.0, 0.0), vec4(0.0, 1.0606602, -1.0606602, 0.0),
+        vec4(0.0, 0.7071068, 0.7071068, 0.0), vec4(0.0, 0.0, -4.0, 1.0)), vec4(1.0), vec4(0.0));
+}";
+
+/// Which fade a particle fragment applies.
+#[derive(Clone, Copy, PartialEq)]
+enum Edge {
+    Hard,
+    Soft(f32),
+}
+
+fn soft_draw(blend: Blend, edge: Edge) -> DrawRecipe {
+    let alpha = if matches!(edge, Edge::Soft(_)) {
+        "v.color.a * sb_soft(v.clip)"
+    } else {
+        "v.color.a"
+    };
+    let fragment = if blend == Blend::Smoke {
+        format!(
+            "@fragment fn fs_puff(v: Out) -> SmokeOut {{ var o: SmokeOut; let a = {alpha};
+             o.accumulation = vec4(vec3(a), a); o.reveal = vec4(a); return o; }}"
+        )
+    } else {
+        format!(
+            "@fragment fn fs_puff(v: Out) -> @location(0) vec4<f32> {{ return vec4(1.0, 1.0, 1.0, {alpha}); }}"
+        )
+    };
+    let mut draw = DrawRecipe::new(
+        "puff",
+        vec![vertex_layout()],
+        &format!("{SOFT_VERTEX}{fragment}"),
+        blend,
+        Stage::Transparent,
+        1..2,
+    );
+    draw.cull = None;
+    if let Edge::Soft(fade) = edge {
+        draw.soft = Some(Soft { fade });
+    }
+    draw
+}
+
+/// A depth texture of the view's size and samples, cleared to the depth of
+/// something `metres` from the camera everywhere (a stand-in for the wall,
+/// since a feature's `draw` has no sampleable scene depth to read).
+fn flat_depth(g: &Gpu, samples: u32, metres: f32, reverse_z: bool) -> wgpu::TextureView {
+    let texture = g.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("flat scene depth"),
+        size: wgpu::Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let mut encoder = g.device.create_command_encoder(&Default::default());
+    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("flat scene depth"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: &view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(if reverse_z {
+                    0.05 / metres
+                } else {
+                    reference::depth_standard(metres, 0.05, 1000.0)
+                }),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    }));
+    g.queue.submit([encoder.finish()]);
+    view
+}
+
+/// Renders the soft scene and returns the picture. Smoke reads the view's
+/// stored depth in its post step; other blends get a depth bound by hand.
+fn soft_picture(g: Gpu, samples: u32, reverse_z: bool, blend: Blend, edge: Edge) -> Vec<[f32; 4]> {
+    let settings = ViewSettings {
+        samples,
+        depth: if reverse_z {
+            DepthConvention::ReverseZInfinite { near: 0.05 }
+        } else {
+            ViewSettings::default().depth
+        },
+        ..view_settings(true)
+    };
+    let mut rig = Rig::new(g, settings.clone(), Hooks::default(), Config::new(8));
+    rig.camera = ViewCamera {
+        view: Mat4::IDENTITY,
+        projection: settings.depth.perspective(60f32.to_radians(), 1.0),
+        eye: Vec3::ZERO,
+    };
+    let mut layout = Layout::default();
+    layout.add("wall", 1);
+    layout.add("puff", 1);
+    let program = rig
+        .p()
+        .add_program(&layout, &[recipe("wall", WALL), recipe("puff", PUFF)])
+        .unwrap();
+    let mesh = quad_mesh(&rig.g.device);
+    rig.p()
+        .add_draw(
+            program,
+            DrawRecipe::new(
+                "wall",
+                vec![vertex_layout()],
+                &WALL_DRAW.replace("quad", "wall"),
+                Blend::Opaque,
+                Stage::Opaque,
+                0..1,
+            ),
+            mesh,
+        )
+        .unwrap();
+    let mesh = quad_mesh(&rig.g.device);
+    rig.p()
+        .add_draw(program, soft_draw(blend, edge), mesh)
+        .unwrap();
+    if blend == Blend::Smoke {
+        let step = rig.p().smoke_resolve();
+        rig.renderer.set_post(rig.view, vec![Box::new(step)]);
+    } else if matches!(edge, Edge::Soft(_)) {
+        let depth = flat_depth(&rig.g, samples, 4.0, reverse_z);
+        rig.p().set_scene_depth(&depth);
+    }
+    rig.queue(program, &[SbInstance::placed(Mat4::IDENTITY, 0, 2)])
+        .unwrap();
+    rig.frame();
+    rig.picture()
+}
+
+const WALL_DRAW: &str = "
+struct Vertex { @location(0) position: vec3<f32> };
+struct Out { @builtin(position) clip: vec4<f32>, @location(0) @interpolate(flat) color: vec4<f32> };
+@vertex fn vs_quad(v: Vertex, @builtin(instance_index) i: u32) -> Out {
+    var o: Out; let s = sb_draw_state(i);
+    o.clip = sb_frame.view_projection * (s.transform * vec4(v.position, 1.0)); o.color = s.color;
+    return o;
+}
+@fragment fn fs_quad(v: Out) -> @location(0) vec4<f32> { return v.color; }";
+
+/// The picture's green channel down the column `x`, with the view depth of
+/// the white quad at each row (`None` outside the quad): the quad's plane
+/// is `n . p = -4 cos 45` with `n = (0, sin 45, cos 45)`, hit by the pixel's
+/// ray `(nx tan 30, ny tan 30, -1)`.
+fn soft_column(picture: &[[f32; 4]], x: u32) -> Vec<(f32, Option<f32>)> {
+    let (s, c) = (45f32.to_radians().sin(), 45f32.to_radians().cos());
+    let t = 30f32.to_radians().tan();
+    (0..SIZE)
+        .map(|y| {
+            let nx = (x as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+            let ny = 1.0 - (y as f32 + 0.5) / SIZE as f32 * 2.0;
+            let ray = Vec3::new(nx * t, ny * t, -1.0);
+            let lambda = -4.0 * c / (s * ray.y + c * ray.z);
+            let hit = ray * lambda;
+            // Local coordinates on the quad (half extent 1.5 on both axes).
+            let along = hit.y * c - (hit.z + 4.0) * s;
+            let inside = hit.x.abs() < 1.45 && along.abs() < 1.45;
+            (
+                picture[(y * SIZE + x) as usize][1],
+                inside.then_some(lambda),
+            )
+        })
+        .collect()
+}
+
+fn check_soft_ramp(picture: &[[f32; 4]], fade: f32, label: &str) {
+    if std::env::var("SOFT_DEBUG").is_ok() {
+        for (y, (g, d)) in soft_column(picture, 32).into_iter().enumerate() {
+            eprintln!("{label} row {y}: green {g:.3} depth {d:?}");
+        }
+    }
+    let mut checked = 0;
+    let mut ramp = 0;
+    for x in [20, 32, 44] {
+        for (y, (green, depth)) in soft_column(picture, x).into_iter().enumerate() {
+            let Some(depth) = depth else { continue };
+            // In front of the wall the fade shows; behind it the wall hides the quad.
+            let want = reference::soft_fade(depth, 4.0, fade);
+            assert!(
+                (green - want).abs() < 0.05,
+                "{label}: column {x} row {y}: green {green}, fade {want} at {depth} m"
+            );
+            checked += 1;
+            ramp += usize::from(want > 0.1 && want < 0.9);
+        }
+    }
+    assert!(checked > 60, "{label}: only {checked} pixels on the quad");
+    assert!(ramp >= 12, "{label}: only {ramp} pixels in the ramp");
+}
+
+fn check_hard_edge(picture: &[[f32; 4]], label: &str) {
+    let column = soft_column(picture, 32);
+    let in_front: Vec<f32> = column
+        .iter()
+        .filter(|(_, d)| d.is_some_and(|d| d < 3.9))
+        .map(|(g, _)| *g)
+        .collect();
+    assert!(in_front.len() > 10, "{label}");
+    assert!(
+        in_front.iter().all(|g| *g > 0.97),
+        "{label}: a hard quad is fully there up to the wall: {in_front:?}"
+    );
+    let between = column
+        .iter()
+        .filter(|(g, d)| d.is_some() && *g > 0.05 && *g < 0.95)
+        .count();
+    assert!(between <= 2, "{label}: {between} pixels between");
+}
+
+#[test]
+fn soft_additive_and_alpha_fade_against_a_bound_scene_depth() {
+    for (blend, label) in [(Blend::Additive, "additive"), (Blend::Alpha, "alpha")] {
+        for samples in [1, 4] {
+            let Some(g) = gpu() else { return };
+            let label = format!("{label} x{samples}");
+            check_soft_ramp(
+                &soft_picture(g, samples, false, blend, Edge::Soft(1.0)),
+                1.0,
+                &label,
+            );
+            let Some(g) = gpu() else { return };
+            check_hard_edge(
+                &soft_picture(g, samples, false, blend, Edge::Hard),
+                &format!("{label} hard"),
+            );
+        }
+    }
+}
+
+#[test]
+fn soft_smoke_fades_against_the_views_stored_depth() {
+    for samples in [1, 4] {
+        let Some(g) = gpu() else { return };
+        let label = format!("smoke x{samples}");
+        check_soft_ramp(
+            &soft_picture(g, samples, false, Blend::Smoke, Edge::Soft(1.0)),
+            1.0,
+            &label,
+        );
+        let Some(g) = gpu() else { return };
+        check_hard_edge(
+            &soft_picture(g, samples, false, Blend::Smoke, Edge::Hard),
+            &format!("{label} hard"),
+        );
+    }
+}
+
+#[test]
+fn a_soft_draw_without_a_scene_depth_is_an_error_not_a_silent_skip() {
+    let Some(g) = gpu() else { return };
+    let mut rig = Rig::new(g, view_settings(true), Hooks::default(), Config::new(8));
+    let mut layout = Layout::default();
+    layout.add("puff", 1);
+    let program = rig
+        .p()
+        .add_program(
+            &layout,
+            &[recipe(
+                "puff",
+                "fn puff_update(i: SbInstance, local: u32, slot: u32) { sb_hide(slot); }",
+            )],
+        )
+        .unwrap();
+    let mesh = quad_mesh(&rig.g.device);
+    let mut draw = soft_draw(Blend::Additive, Edge::Soft(1.0));
+    draw.range = 0..1;
+    rig.p().add_draw(program, draw, mesh).unwrap();
+    rig.queue(program, &[SbInstance::placed(Mat4::IDENTITY, 0, 1)])
+        .unwrap();
+    let error = rig
+        .renderer
+        .render(
+            &FrameInput {
+                time: 0.0,
+                frame: 1,
+            },
+            &[ViewFrame {
+                view: rig.view,
+                camera: rig.camera,
+                clear: wgpu::Color::BLACK,
+            }],
+            &mut rig.g.egui,
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("set_scene_depth"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn soft_particles_work_with_a_reverse_z_view() {
+    for (blend, samples) in [(Blend::Smoke, 1), (Blend::Smoke, 4), (Blend::Additive, 1)] {
+        let Some(g) = gpu() else { return };
+        check_soft_ramp(
+            &soft_picture(g, samples, true, blend, Edge::Soft(1.0)),
+            1.0,
+            &format!("{blend:?} x{samples} reverse-z"),
+        );
+    }
 }

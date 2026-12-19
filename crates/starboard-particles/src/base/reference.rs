@@ -84,6 +84,26 @@ pub fn flight(p0: Vec3, v0: Vec3, drag: f32, restitution: f32, ground: f32, t: f
     f
 }
 
+/// How visible a soft particle is: 0 at the surface it meets (or behind
+/// it), rising linearly to 1 at `fade` metres in front of it. The CPU mirror
+/// of the WGSL `sb_soft_fade`; both depths are view depths in metres (the
+/// core's `sb_linear_depth`), `fade` is above zero.
+pub fn soft_fade(particle_depth: f32, scene_depth: f32, fade: f32) -> f32 {
+    ((scene_depth - particle_depth) / fade).clamp(0.0, 1.0)
+}
+
+/// The core's `sb_linear_depth` for `DepthConvention::Standard`: the view
+/// distance of a depth-buffer value.
+pub fn linear_depth_standard(depth: f32, near: f32, far: f32) -> f32 {
+    near * far / (far - depth * (far - near)).max(1e-30)
+}
+
+/// The depth-buffer value of a view distance, `Standard` convention (the
+/// inverse of [`linear_depth_standard`]).
+pub fn depth_standard(linear: f32, near: f32, far: f32) -> f32 {
+    (far - near * far / linear) / (far - near)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +143,31 @@ mod tests {
         let f = flight(Vec3::new(0.0, -2.0, 0.0), Vec3::ZERO, 1.0, 0.3, 1.0, 100.0);
         assert_eq!(f.p.y, 1.0);
         assert!(f.landed > 0.0);
+    }
+
+    #[test]
+    fn soft_fade_ramps_between_the_surface_and_the_distance() {
+        assert_eq!(soft_fade(4.0, 4.0, 0.5), 0.0, "at the surface");
+        assert_eq!(soft_fade(5.0, 4.0, 0.5), 0.0, "behind it");
+        assert_eq!(soft_fade(3.5, 4.0, 0.5), 1.0, "a fade distance in front");
+        assert_eq!(soft_fade(1.0, 4.0, 0.5), 1.0, "far in front");
+        assert_eq!(soft_fade(3.75, 4.0, 0.5), 0.5);
+        assert_eq!(soft_fade(0.0, f32::MAX, 0.5), 1.0, "nothing behind it");
+        let ramp: Vec<f32> = (0..9)
+            .map(|i| soft_fade(3.5 + i as f32 * 0.0625, 4.0, 0.5))
+            .collect();
+        assert!(ramp.windows(2).all(|w| w[1] <= w[0]), "{ramp:?}");
+    }
+
+    #[test]
+    fn standard_depth_round_trips_through_the_view_distance() {
+        for metres in [0.1f32, 1.0, 4.0, 37.5, 900.0] {
+            let d = depth_standard(metres, 0.05, 1000.0);
+            let back = linear_depth_standard(d, 0.05, 1000.0);
+            assert!(
+                (back - metres).abs() <= metres * 1e-3,
+                "{metres} -> {d} -> {back}"
+            );
+        }
     }
 }
