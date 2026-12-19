@@ -31,6 +31,10 @@ pub mod fog;
 #[cfg(feature = "shadows")]
 pub mod shadows;
 
+/// The maths crate this API's vectors and matrices come from. Starboard is on
+/// glam 0.30; a game on another version converts at the boundary, or uses
+/// this re-export (`starboard_render::glam::Vec3`) so the types always match.
+pub use glam;
 pub use view::{
     DepthConvention, DrawCtx, EncodeCtx, FeatureId, FrameInput, GameSlots, Output, PrepareCtx,
     RenderFeature, Renderer, Stage, ViewCamera, ViewCtx, ViewFrame, ViewId, ViewSettings, ViewSize,

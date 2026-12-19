@@ -20,6 +20,10 @@
 //! a post step ([`base::SmokeResolve`]) that a game places before the
 //! composite in its chain. Layers: [`oneshot`] (feature `oneshot`) and
 //! `continuous` (feature `continuous`).
+/// The maths crate this API's vectors and matrices come from (glam 0.30, the
+/// same as `starboard_render::glam`). Use this re-export, or the same
+/// version, so a game's `Vec3` is the one these functions take.
+pub use starboard_render::glam;
 pub mod base;
 #[cfg(feature = "continuous")]
 pub mod continuous;
