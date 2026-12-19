@@ -48,8 +48,9 @@ struct OutputTarget {
     key: OutputKey,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    /// The view egui is given: `view`, or one in the format the output
-    /// asked for ([`Output::EguiAs`]).
+    /// The alternate view: `view`, or one in the format the output asked
+    /// for ([`Output::EguiAs`], [`Output::TextureAs`]). egui reads it when
+    /// there is an `egui_id`.
     egui_view: wgpu::TextureView,
     egui_id: Option<egui::TextureId>,
 }
@@ -119,6 +120,12 @@ pub(crate) struct ViewState {
     targets: Targets,
     scene_copy: Option<SceneCopy>,
     scene_depth: Option<SceneDepth>,
+    /// The HDR target holds the scene of an earlier render (and the targets
+    /// were not remade since), so a frame may run the post chain alone.
+    scene_held: bool,
+    /// [`Renderer::sync`] remade the targets and the features have not been
+    /// told yet.
+    resized: bool,
     output: OutputTarget,
     features: Vec<FeatureSlot>,
     post: PostChain,
@@ -180,10 +187,10 @@ fn make_output(
     device: &wgpu::Device,
     key: &OutputKey,
 ) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
-    let egui_format = match key.output {
-        Output::EguiAs { view_format, .. } if view_format != key.format => Some(view_format),
-        _ => None,
-    };
+    let egui_format = key
+        .output
+        .view_format()
+        .filter(|&format| format != key.format);
     let view_formats: &[wgpu::TextureFormat] = match &egui_format {
         Some(format) => std::slice::from_ref(format),
         None => &[],
@@ -280,10 +287,10 @@ fn validate_settings(settings: &ViewSettings) -> Result<()> {
         "{:?} is not a depth-only format",
         settings.depth_format
     );
-    if let Output::EguiAs { view_format, .. } = settings.output {
+    if let Some(view_format) = settings.output.view_format() {
         ensure!(
             view_format.remove_srgb_suffix() == settings.output_format.remove_srgb_suffix(),
-            "The egui view format {view_format:?} must be {:?} with or without the sRGB curve",
+            "The output view format {view_format:?} must be {:?} with or without the sRGB curve",
             settings.output_format
         );
     }
@@ -419,6 +426,7 @@ impl ViewState {
             self.targets = make_targets(device, key);
             self.scene_copy = None;
             self.scene_depth = None;
+            self.scene_held = false;
             self.post.dirty = true;
             remade = true;
         }
@@ -676,6 +684,8 @@ impl Renderer {
             targets,
             scene_copy: None,
             scene_depth: None,
+            scene_held: false,
+            resized: false,
             output: OutputTarget {
                 key: output_key,
                 texture,
@@ -844,12 +854,75 @@ impl Renderer {
         self.state(view).gpu_ms
     }
 
+    /// Applies the view's pending size and settings now, without rendering:
+    /// resizes the targets, remakes the output texture (and updates its egui
+    /// registration) and rebuilds the post chain, exactly as the next
+    /// [`Self::render`] would first do. [`Self::output`], [`Self::output_view`]
+    /// and [`Self::texture_id`] are then valid at the final size (a view
+    /// starts 1x1 until its first render). Features hear about the new size
+    /// before their next `prepare`, as always. Fails when the post chain
+    /// cannot reach the output (see [`Self::render`]); the chain is then
+    /// rebuilt again at the next render or `sync`.
+    pub fn sync(&mut self, view: ViewId, egui: &mut egui_wgpu::Renderer) -> Result<()> {
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let state = self.view_mut(view);
+        if state.sync(&device, egui) {
+            state.resized = true;
+        }
+        if state.post.dirty {
+            state.rebuild_post(&device, &queue)?;
+        }
+        Ok(())
+    }
+
     /// Draws the given views in order into one encoder and submits once.
     /// Timing is described at [`Self::set_gpu_timer`].
+    ///
+    /// Every failure is an `Err` (a removed view, slots not set, a chain
+    /// that cannot reach the output, a feature or step returning `Err`);
+    /// see the section on errors at [`Self::render_with`].
     pub fn render(
         &mut self,
         input: &FrameInput,
         views: &[ViewFrame],
+        egui: &mut egui_wgpu::Renderer,
+    ) -> Result<()> {
+        self.render_with(input, views, &[], egui)
+    }
+
+    /// [`Self::render`], where the views in `reuse_scene` run only their
+    /// post chain on the HDR picture the last scene render left (a feed
+    /// whose scene redraws every second frame but whose grain must move
+    /// every frame), in the same encoder and submit as the others.
+    ///
+    /// For such a view the frame skips `prepare`, the `Shadow`, `Compute`,
+    /// scene and `Resolved` stages of every feature (their work is part of
+    /// the scene; nothing is drawn or encoded, `frame.camera` and `frame.clear`
+    /// are not used), and runs the chain's steps with
+    /// `PostCtx::frame` and `time` from `input` as given. The steps see the
+    /// scene exactly as it was left. The scene is drawn as usual, so a
+    /// `reuse_scene` view is never an error, when
+    /// - no scene was rendered yet,
+    /// - the targets were remade since (size, scale or settings changed, so
+    ///   the held picture is gone), or
+    /// - the chain has an `in_place` step, which draws over the HDR target
+    ///   and would pile onto it again every frame.
+    ///
+    /// [`Self::scene_held`] says beforehand whether a view can reuse its
+    /// scene. A view in `reuse_scene` that is not among `views` is ignored.
+    ///
+    /// # Errors
+    /// Nothing is submitted when any view fails: the frame is dropped whole
+    /// and views keep their previous output (a game that shows the `Err`
+    /// instead of carrying on sees a stale picture only until it fixes the
+    /// cause). A failed frame leaves state consistent: the next render
+    /// starts as usual, and a post chain that failed to build is rebuilt.
+    pub fn render_with(
+        &mut self,
+        input: &FrameInput,
+        views: &[ViewFrame],
+        reuse_scene: &[ViewId],
         egui: &mut egui_wgpu::Renderer,
     ) -> Result<()> {
         if let Some(timing) = &mut self.timing {
@@ -875,6 +948,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("starboard frame"),
             });
+        let mut drawn = Vec::with_capacity(views.len());
         for (i, frame) in views.iter().enumerate() {
             let state = self
                 .views
@@ -892,15 +966,18 @@ impl Renderer {
             if let Some((timer, first)) = pair {
                 stamp(&mut encoder, timer, Some(first), None);
             }
-            render_view(
+            if render_view(
                 &self.device,
                 &self.queue,
                 state,
                 frame,
                 input,
+                reuse_scene.contains(&frame.view),
                 &mut encoder,
                 egui,
-            )?;
+            )? {
+                drawn.push(frame.view);
+            }
             if let Some((timer, first)) = pair {
                 stamp(&mut encoder, timer, None, Some(first + 1));
             }
@@ -909,10 +986,21 @@ impl Renderer {
             timing.timer.end(&mut encoder);
         }
         self.queue.submit([encoder.finish()]);
+        // The scene is held once the work that draws it was submitted.
+        for view in drawn {
+            self.view_mut(view).scene_held = true;
+        }
         if let Some(timing) = &mut self.timing {
             timing.timer.submitted();
         }
         Ok(())
+    }
+
+    /// Whether the view holds the scene of an earlier render, so that
+    /// [`Self::render_with`] can run its post chain alone (false until the
+    /// first render and after the targets are remade).
+    pub fn scene_held(&self, view: ViewId) -> bool {
+        self.state(view).scene_held
     }
 
     /// The view's target size (HDR, depth and samples), after scale and caps.
@@ -991,6 +1079,21 @@ impl Renderer {
     pub fn output_view(&self, view: ViewId) -> &wgpu::TextureView {
         &self.state(view).output.view
     }
+
+    /// The finished picture in the alternate format the view's output asked
+    /// for ([`Output::TextureAs`], or [`Output::EguiAs`]), e.g. an sRGB
+    /// output read as non-sRGB so that a shader gets the stored bytes. `None`
+    /// for the other outputs. Like [`Self::output_view`] it is replaced when
+    /// the output is remade.
+    pub fn output_view_as(&self, view: ViewId) -> Option<&wgpu::TextureView> {
+        let state = self.state(view);
+        state
+            .output
+            .key
+            .output
+            .view_format()
+            .map(|_| &state.output.egui_view)
+    }
 }
 
 /// An empty compute pass that writes a timestamp when it begins or ends.
@@ -1006,25 +1109,37 @@ fn stamp(
     }));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_view(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     state: &mut ViewState,
     frame: &ViewFrame,
     input: &FrameInput,
+    reuse_scene: bool,
     encoder: &mut wgpu::CommandEncoder,
     egui: &mut egui_wgpu::Renderer,
-) -> Result<()> {
+) -> Result<bool> {
     ensure!(
         state.group.is_some(),
         "The view declares game slots; call set_slots before rendering it"
     );
-    state.camera = frame.camera;
     state.input = *input;
-    let remade = state.sync(device, egui);
+    let remade = state.sync(device, egui) | std::mem::take(&mut state.resized);
     if state.post.dirty {
         state.rebuild_post(device, queue)?;
     }
+    if reuse_scene && state.scene_held && !state.post.plan.iter().any(|plan| plan.in_place) {
+        // The chain alone, on the picture the last scene left. Features
+        // hear about a resize only with a scene frame (it also remade
+        // the targets, which drops the held scene).
+        let mut steps = std::mem::take(&mut state.post.steps);
+        let result = run_post(device, queue, state, &mut steps, encoder);
+        state.post.steps = steps;
+        result?;
+        return Ok(false);
+    }
+    state.camera = frame.camera;
     // The frame block, lighting and fog are small writes, once per frame.
     let block = SbFrame::new(
         &state.camera,
@@ -1060,7 +1175,7 @@ fn render_view(
     );
     state.features = features;
     state.post.steps = steps;
-    result
+    result.map(|()| true)
 }
 
 #[allow(clippy::too_many_arguments)]

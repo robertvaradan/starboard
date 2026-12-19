@@ -1966,3 +1966,415 @@ fn without_a_request_there_is_no_depth_texture_and_no_split() {
         );
     }
 }
+
+/// What a [`Counted`] feature was asked to do.
+#[derive(Default)]
+struct Counts {
+    prepares: u32,
+    draws: u32,
+    encodes: u32,
+    resizes: u32,
+}
+
+/// Wraps a feature and counts what the renderer asks of it.
+struct Counted<F> {
+    inner: F,
+    counts: Arc<Mutex<Counts>>,
+}
+impl<F: RenderFeature> Counted<F> {
+    fn new(inner: F) -> (Self, Arc<Mutex<Counts>>) {
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        (
+            Self {
+                inner,
+                counts: counts.clone(),
+            },
+            counts,
+        )
+    }
+}
+impl<F: RenderFeature> RenderFeature for Counted<F> {
+    fn prepare(&mut self, ctx: &mut PrepareCtx<'_>) -> Result<()> {
+        self.counts.lock().unwrap().prepares += 1;
+        self.inner.prepare(ctx)
+    }
+    fn encode(&mut self, stage: Stage, ctx: &mut starboard_render::EncodeCtx<'_>) -> Result<()> {
+        self.counts.lock().unwrap().encodes += 1;
+        self.inner.encode(stage, ctx)
+    }
+    fn draw(&self, stage: Stage, pass: &mut wgpu::RenderPass<'_>, ctx: &DrawCtx<'_>) {
+        if stage == Stage::Opaque {
+            self.counts.lock().unwrap().draws += 1;
+        }
+        self.inner.draw(stage, pass, ctx);
+    }
+    fn resize(&mut self, ctx: &starboard_render::ViewCtx<'_>) -> Result<()> {
+        self.counts.lock().unwrap().resizes += 1;
+        self.inner.resize(ctx)
+    }
+}
+
+mod frame_steps {
+    use super::*;
+    use starboard_render::post::{PostCtx, PostSetup, PostStep};
+
+    /// Writes its input plus `0.125 * frame` in red: a picture that changes
+    /// with the frame number alone.
+    pub struct AddFrame {
+        pub pipeline: Option<wgpu::RenderPipeline>,
+        pub encodes: Arc<Mutex<u32>>,
+        /// Fails its encodes (or its resize) on demand.
+        pub fail: Arc<Mutex<bool>>,
+        pub format: Option<wgpu::TextureFormat>,
+    }
+    impl AddFrame {
+        pub fn new() -> (Self, Arc<Mutex<u32>>, Arc<Mutex<bool>>) {
+            let encodes = Arc::new(Mutex::new(0));
+            let fail = Arc::new(Mutex::new(false));
+            (
+                Self {
+                    pipeline: None,
+                    encodes: encodes.clone(),
+                    fail: fail.clone(),
+                    format: None,
+                },
+                encodes,
+                fail,
+            )
+        }
+    }
+    impl PostStep for AddFrame {
+        fn output_format(&self, setup: &PostSetup<'_>) -> wgpu::TextureFormat {
+            self.format.unwrap_or(setup.output_format)
+        }
+        fn resize(&mut self, setup: &PostSetup<'_>) -> Result<()> {
+            let source = format!(
+                "@group(0) @binding(0) var src: texture_2d<f32>;{VERTEX}\n\
+                 @fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {{ return textureLoad(src, vec2<i32>(at.xy), 0); }}"
+            );
+            let module = setup
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("add frame"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            self.pipeline = Some(setup.device.create_render_pipeline(
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("add frame"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: self.output_format(setup),
+                            blend: Some(wgpu::BlendState {
+                                color: add,
+                                alpha: add,
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview: None,
+                    cache: None,
+                },
+            ));
+            Ok(())
+        }
+        fn encode(&mut self, ctx: &mut PostCtx<'_>) -> Result<()> {
+            *self.encodes.lock().unwrap() += 1;
+            anyhow::ensure!(!*self.fail.lock().unwrap(), "the step was told to fail");
+            let pipeline = self.pipeline.as_ref().unwrap();
+            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(ctx.input),
+                }],
+            });
+            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("add frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ctx.output,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: ctx.frame as f64 * 0.125,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+            Ok(())
+        }
+    }
+}
+
+fn frame_input(frame: u64) -> FrameInput {
+    FrameInput {
+        time: frame as f32,
+        frame,
+    }
+}
+
+#[test]
+fn a_view_can_run_only_its_post_chain_on_the_held_scene() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let feed = renderer
+        .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+        .unwrap();
+    let other = renderer
+        .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+        .unwrap();
+    for view in [feed, other] {
+        renderer.set_shown_size(view, [4, 4]);
+    }
+    let (scene, feed_counts) = Counted::new(Fullscreen::new(
+        Stage::Opaque,
+        "vec4<f32>(0.5, 0.25, 0.0, 1.0)",
+    ));
+    renderer.add_feature(feed, Box::new(scene), 0);
+    let (scene, other_counts) = Counted::new(Fullscreen::new(
+        Stage::Opaque,
+        "vec4<f32>(0.0, 0.0, 0.5, 1.0)",
+    ));
+    renderer.add_feature(other, Box::new(scene), 0);
+    let (step, step_encodes, _) = frame_steps::AddFrame::new();
+    renderer.set_post(feed, vec![Box::new(step)]);
+    let frames = |view: &[ViewId]| -> Vec<ViewFrame> {
+        view.iter().map(|&view| frame(view, [0.0; 4])).collect()
+    };
+    let run = |gpu: &mut Gpu, renderer: &mut Renderer, n: u64, reuse: &[ViewId]| {
+        renderer
+            .render_with(
+                &frame_input(n),
+                &frames(&[feed, other]),
+                reuse,
+                &mut gpu.egui,
+            )
+            .unwrap();
+    };
+    let red = |gpu: &Gpu, renderer: &Renderer| centre(gpu, renderer, feed);
+    let counts = |c: &Arc<Mutex<Counts>>| {
+        let c = c.lock().unwrap();
+        (c.prepares, c.draws, c.encodes)
+    };
+
+    // Nothing was rendered yet: the scene is drawn after all.
+    assert!(!renderer.scene_held(feed));
+    run(&mut gpu, &mut renderer, 1, &[feed]);
+    assert!(renderer.scene_held(feed));
+    assert_eq!(red(&gpu, &renderer), [0.625, 0.25, 0.0, 1.0]);
+    assert_eq!(counts(&feed_counts), (1, 1, 3));
+    // Post alone: no prepare, no draw, no encode of any stage, but the
+    // step runs with this frame's number; the other view is drawn in full.
+    run(&mut gpu, &mut renderer, 2, &[feed]);
+    assert_eq!(red(&gpu, &renderer), [0.75, 0.25, 0.0, 1.0]);
+    assert_eq!(counts(&feed_counts), (1, 1, 3));
+    assert_eq!(counts(&other_counts), (2, 2, 6));
+    assert_eq!(*step_encodes.lock().unwrap(), 2);
+    assert_eq!(centre(&gpu, &renderer, other), [0.0, 0.0, 0.5, 1.0]);
+    // Without the request, a normal frame.
+    run(&mut gpu, &mut renderer, 3, &[]);
+    assert_eq!(red(&gpu, &renderer), [0.875, 0.25, 0.0, 1.0]);
+    assert_eq!(counts(&feed_counts), (2, 2, 6));
+    run(&mut gpu, &mut renderer, 4, &[feed]);
+    assert_eq!(red(&gpu, &renderer), [1.0, 0.25, 0.0, 1.0]);
+    assert_eq!(counts(&feed_counts), (2, 2, 6));
+    assert_eq!(*step_encodes.lock().unwrap(), 4);
+    // A new size drops the held scene: it is drawn again, and the
+    // features hear of the size.
+    let resizes = feed_counts.lock().unwrap().resizes;
+    renderer.set_shown_size(feed, [6, 2]);
+    run(&mut gpu, &mut renderer, 5, &[feed]);
+    assert_eq!(counts(&feed_counts), (3, 3, 9));
+    assert_eq!(feed_counts.lock().unwrap().resizes, resizes + 1);
+    assert_eq!(renderer.output_size(feed), [6, 2]);
+    assert!(renderer.scene_held(feed));
+    run(&mut gpu, &mut renderer, 6, &[feed]);
+    assert_eq!(counts(&feed_counts), (3, 3, 9));
+    assert_eq!(red(&gpu, &renderer), [0.5 + 0.75, 0.25, 0.0, 1.0]);
+    // So do new settings.
+    renderer
+        .set_settings(
+            feed,
+            ViewSettings {
+                store_depth: true,
+                ..hdr_settings(1)
+            },
+        )
+        .unwrap();
+    run(&mut gpu, &mut renderer, 7, &[feed]);
+    assert_eq!(counts(&feed_counts).0, 4);
+}
+
+#[test]
+fn a_chain_with_an_in_place_step_cannot_reuse_the_scene() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let view = renderer
+        .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+        .unwrap();
+    renderer.set_shown_size(view, [2, 2]);
+    let (scene, counts) = Counted::new(Fullscreen::new(Stage::Opaque, "vec4<f32>(0.5)"));
+    renderer.add_feature(view, Box::new(scene), 0);
+    renderer.set_post(view, vec![Box::new(InPlaceNoop)]);
+    for n in 1..=3 {
+        renderer
+            .render_with(
+                &frame_input(n),
+                &[frame(view, [0.0; 4])],
+                &[view],
+                &mut gpu.egui,
+            )
+            .unwrap();
+    }
+    // Drawn every time: reusing would apply the in-place step again.
+    assert_eq!(counts.lock().unwrap().draws, 3);
+}
+
+struct InPlaceNoop;
+impl starboard_render::post::PostStep for InPlaceNoop {
+    fn in_place(&self) -> bool {
+        true
+    }
+    fn resize(&mut self, _: &starboard_render::post::PostSetup<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn encode(&mut self, _: &mut starboard_render::post::PostCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn the_output_can_be_bound_in_the_other_srgb_format() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let srgb_output = |output| ViewSettings {
+        hdr_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        output,
+        ..Default::default()
+    };
+    let plain = renderer
+        .create_view(
+            srgb_output(Output::Texture),
+            GameSlots::default(),
+            &mut gpu.egui,
+        )
+        .unwrap();
+    let raw = renderer
+        .create_view(
+            srgb_output(Output::TextureAs {
+                view_format: wgpu::TextureFormat::Rgba8Unorm,
+            }),
+            GameSlots::default(),
+            &mut gpu.egui,
+        )
+        .unwrap();
+    for view in [plain, raw] {
+        renderer.set_shown_size(view, [2, 2]);
+        // 0.5 in linear light is stored as byte 188 in an sRGB texture.
+        render_one(&mut gpu, &mut renderer, view, [0.5, 0.5, 0.5, 1.0]).unwrap();
+        // Texture outputs have no egui registration.
+        assert!(renderer.texture_id(view).is_none());
+        assert!(renderer.egui_view(view).is_none());
+    }
+    assert!(renderer.output_view_as(plain).is_none());
+    // output_view stays as it was: the sRGB view decodes (0.5 -> 128).
+    for view in [plain, raw] {
+        let decoded = sample_bytes(&gpu, renderer.output_view(view));
+        assert!(decoded[0].abs_diff(128) <= 1, "{decoded:?}");
+    }
+    // The alternate view gives the stored bytes.
+    let bytes = sample_bytes(&gpu, renderer.output_view_as(raw).unwrap());
+    assert!(bytes[0].abs_diff(188) <= 1, "{bytes:?}");
+    assert_eq!(renderer.capture_rgba8(raw).unwrap()[0], bytes[0]);
+    // It follows a resize, still raw.
+    renderer.set_shown_size(raw, [3, 3]);
+    render_one(&mut gpu, &mut renderer, raw, [0.5, 0.5, 0.5, 1.0]).unwrap();
+    let bytes = sample_bytes(&gpu, renderer.output_view_as(raw).unwrap());
+    assert!(bytes[0].abs_diff(188) <= 1, "{bytes:?}");
+    // A format that is not the output's pair is refused, and so is a
+    // settings change to one.
+    let wrong = srgb_output(Output::TextureAs {
+        view_format: wgpu::TextureFormat::Rgba16Float,
+    });
+    assert!(
+        renderer
+            .create_view(wrong.clone(), GameSlots::default(), &mut gpu.egui)
+            .is_err()
+    );
+    assert!(renderer.set_settings(plain, wrong).is_err());
+}
+
+#[test]
+fn sync_applies_the_size_before_the_first_render() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let view = renderer
+        .create_view(
+            ViewSettings {
+                output: Output::Egui {
+                    filter: wgpu::FilterMode::Nearest,
+                },
+                ..hdr_settings(1)
+            },
+            GameSlots::default(),
+            &mut gpu.egui,
+        )
+        .unwrap();
+    let (scene, counts) = Counted::new(Fullscreen::new(Stage::Opaque, "vec4<f32>(0.5)"));
+    renderer.add_feature(view, Box::new(scene), 0);
+    // 1x1 until told.
+    assert_eq!(renderer.output(view).size().width, 1);
+    renderer.set_shown_size(view, [6, 3]);
+    renderer.sync(view, &mut gpu.egui).unwrap();
+    let texture = renderer.output(view);
+    assert_eq!((texture.width(), texture.height()), (6, 3));
+    assert_eq!(renderer.output_size(view), [6, 3]);
+    let id = renderer.texture_id(view).unwrap();
+    // Nothing is drawn by it, and nothing changes the second time.
+    assert_eq!(counts.lock().unwrap().draws, 0);
+    renderer.sync(view, &mut gpu.egui).unwrap();
+    // The first render keeps the texture and its egui id, and the
+    // feature hears of the size once.
+    render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+    assert_eq!(renderer.texture_id(view), Some(id));
+    assert_eq!(renderer.output(view).size().width, 6);
+    assert_eq!(counts.lock().unwrap().resizes, 1);
+    assert_eq!(centre(&gpu, &renderer, view), [0.5; 4]);
+    // A synced resize reaches the features too, with the same id.
+    renderer.set_shown_size(view, [2, 5]);
+    renderer.sync(view, &mut gpu.egui).unwrap();
+    assert_eq!(renderer.output(view).size().height, 5);
+    render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+    assert_eq!(counts.lock().unwrap().resizes, 2);
+    assert_eq!(renderer.texture_id(view), Some(id));
+}

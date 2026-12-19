@@ -52,6 +52,7 @@ The game chooses every setting:
 - **MSAA count:** chosen by the game; `supported_samples` is only a helper.
 - **Size:** render scale, a line cap and a pixel cap, as `starboard::view_size::ViewSize` (its `target(shown)` gives the target size). The view's output texture is the shown size; the HDR target and depth are the capped size, and a post step upscales between them.
 - **Output format.**
+- **Output:** `Egui` and `EguiAs` register the output with egui; `Texture` and `TextureAs` leave it to the game (`Renderer::output_view`). `EguiAs` and `TextureAs` also make the output texture with a second view format, the same format with or without the sRGB curve, and give that view (`egui_view`, `output_view_as`): a shader or egui then reads the stored bytes without decoding them again.
 - **`store_depth`:** off by default. When on, the scene depth is kept for later passes and post steps.
 
 **Stages** (see `view.rs` for the full frame):
@@ -60,6 +61,10 @@ The game chooses every setting:
 3. Only when a feature asked for a scene copy (`PrepareCtx::request_scene_copy`) and/or the scene depth (`PrepareCtx::request_scene_depth`) this frame: A resolves into the colour copy (with one sample, the colour is copied into it), the depth attachment is copied whole into the depth copy, then pass B carries on from A (colour and depth loaded) and runs `Refract`, then `Transparent`. Both requests share the one split. The textures are made on the first request, kept across frames and remade with the targets, so a view nobody asks anything of pays for nothing.
 4. `Resolved`: encode on the resolved HDR picture.
 5. The post chain.
+
+**Post alone.** `Renderer::render_with(input, frames, reuse_scene, egui)` is `render` where the views listed in `reuse_scene` run only step 5 on the HDR picture their last scene render left, in the same submit. Nothing else of that view runs: no `prepare`, no stage of any feature (`Resolved` included), no new camera or clear. The steps get this frame's `PostCtx::frame` and `time`. If the view cannot reuse a scene, it draws one as usual and is never an error: no scene was rendered yet, the targets were remade since (size, scale or settings changed), or the chain has an `in_place` step (it would draw over the held picture again every frame). `Renderer::scene_held(view)` says whether it can.
+
+**Syncing.** A view's targets and output are 1x1 until its first render. `Renderer::sync(view, egui)` applies the pending size and settings at once (targets, output texture and its egui registration, the post chain), so `output`, `output_view` and `texture_id` are valid at the final size; the first render keeps them, and features still hear of the size before their next `prepare`.
 
 **Scene depth in pass B** (soft particles, depth fades): `DrawCtx::scene_depth` is `Some` in `Refract` and `Transparent` on frames where a feature called `request_scene_depth`, and `None` otherwise and in pass A. It is a copy, in the view's depth convention (cleared value means nothing drawn), so pass B can read it while it depth-tests against the live depth. The depth format must be `Depth32Float` or `Depth16Unorm`; `store_depth` does not matter. A shader declares it as `texture_depth_2d` with one sample and `texture_depth_multisampled_2d` with more (`ViewCtx::scene_depth_wgsl_type()`, `DrawCtx::scene_depth_multisampled()`), reads it with `textureLoad` (no filtering sampler), and the bind group layout entry comes from `ViewCtx::scene_depth_layout_entry(binding, visibility)`. `Renderer::has_scene_depth(view)` tells whether the texture exists.
 

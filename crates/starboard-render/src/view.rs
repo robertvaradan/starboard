@@ -31,9 +31,17 @@
 //! 6. The view's post chain into its output (an empty chain copies the HDR
 //!    target); an egui view's texture is updated when its output was remade.
 //!
+//! A view may instead run only step 6 of that list on the HDR picture the
+//! last scene left, in the same submit as the other views
+//! ([`Renderer::render_with`]): a feed whose scene redraws every other frame
+//! but whose grain moves every frame. No feature does anything on such a
+//! frame (no `prepare`, no `encode`, no `draw`).
+//!
 //! Everything that depends on size is remade lazily at the start of
 //! [`Renderer::render`]: `set_shown_size` and `set_settings` only record
 //! the change, and [`Renderer::size`] answers for it at once.
+//! [`Renderer::sync`] applies it without rendering, so the output texture
+//! has its final size (and egui its texture id) before the first frame.
 //!
 //! A view costs its targets, three small uniform buffers and one bind
 //! group. Nothing is created per frame but the passes; bind groups are
@@ -122,6 +130,19 @@ pub enum Output {
     },
     /// A sampleable texture for the game, such as a screen in the world.
     Texture,
+    /// [`Output::Texture`] that also lets the game bind the output in
+    /// `view_format` ([`Renderer::output_view_as`]) instead of in the output
+    /// format: the same bytes read with or without the sRGB curve, e.g. a
+    /// material sampling an `Rgba8UnormSrgb` output as `Rgba8Unorm` so that
+    /// it gets the stored bytes undecoded (the cause of a +-1/255 when a
+    /// shader decodes, re-encodes and rounds again). The pair must be the
+    /// same format with and without the sRGB curve, exactly as for
+    /// [`Output::EguiAs`]; anything else fails when the view is made or its
+    /// settings change. The output texture is made with `view_format` among
+    /// its `view_formats` (not on downlevel GL without
+    /// `DownlevelFlags::VIEW_FORMATS`). [`Renderer::output_view`] stays the
+    /// view in the output format.
+    TextureAs { view_format: wgpu::TextureFormat },
 }
 
 impl Output {
@@ -129,7 +150,18 @@ impl Output {
     pub fn egui_filter(&self) -> Option<wgpu::FilterMode> {
         match *self {
             Output::Egui { filter } | Output::EguiAs { filter, .. } => Some(filter),
-            Output::Texture => None,
+            Output::Texture | Output::TextureAs { .. } => None,
+        }
+    }
+
+    /// The format of the alternate view of the output texture
+    /// ([`Output::EguiAs`], [`Output::TextureAs`]).
+    pub fn view_format(&self) -> Option<wgpu::TextureFormat> {
+        match *self {
+            Output::EguiAs { view_format, .. } | Output::TextureAs { view_format } => {
+                Some(view_format)
+            }
+            Output::Egui { .. } | Output::Texture => None,
         }
     }
 }
