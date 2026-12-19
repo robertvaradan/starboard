@@ -29,9 +29,16 @@
 //! - [`FogCurve::Exp`]: `f = 1 - exp(-density * x)`
 //! - [`FogCurve::Exp2`]: `f = 1 - exp(-(density * x)²)`
 //!
-//! then returns `mix(color, fog_color, f * strength(kind))`, in linear
-//! light. `strength(kind)` is the table's entry for kinds below 32 and 1
-//! for every other kind. `end` is only read by the linear curve.
+//! then returns `mix(color, fog_color, f * strength(kind) * scale)`, in
+//! linear light. `strength(kind)` is the table's entry for kinds below 32 and
+//! 1 for every other kind. `end` is only read by the linear curve.
+//!
+//! `scale` is 1 unless the game composes with
+//! [`HookSource::StandardScaled`](crate::wgsl::HookSource::StandardScaled),
+//! which adds the game's `sb_fog_scale(world, kind) -> f32`: a per-fragment
+//! strength from the game's own data (a group-0 slot), e.g. less fog indoors
+//! or in a lit volume. It multiplies the strength of the kind, so the
+//! table stays the base and the game's function only shapes it.
 use glam::Vec3;
 
 /// How fog thickens past the start distance.

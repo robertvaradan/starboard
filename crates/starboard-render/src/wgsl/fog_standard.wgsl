@@ -16,5 +16,6 @@ fn sb_fog(color: vec3<f32>, world: vec3<f32>, kind: u32) -> vec3<f32> {
     if (kind < 32u) {
         strength = sb_fog_params.kinds[kind >> 2u][kind & 3u];
     }
+    strength = strength * sb_fog_scale(world, kind);
     return mix(color, sb_fog_params.color_start.rgb, clamp(amount * strength, 0.0, 1.0));
 }

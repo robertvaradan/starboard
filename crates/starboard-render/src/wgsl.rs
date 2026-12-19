@@ -33,6 +33,8 @@
 //! const SB_SURFACE: u32 = 0u;   // kinds below 16 are starboard's
 //! const SB_PARTICLE: u32 = 1u;  // games number their own kinds from 16
 //! fn sb_fog(color: vec3<f32>, world: vec3<f32>, kind: u32) -> vec3<f32>
+//! // with `HookSource::StandardScaled`, the game's, read by the standard fog:
+//! fn sb_fog_scale(world: vec3<f32>, kind: u32) -> f32
 //! fn sb_light(albedo: vec3<f32>, normal: vec3<f32>, world: vec3<f32>, kind: u32) -> vec3<f32>
 //! fn sb_sky(direction: vec3<f32>) -> vec3<f32>
 //! ```
@@ -100,8 +102,19 @@ pub enum HookSource {
     /// The game's WGSL defining the hook.
     Game(String),
     /// Starboard's standard distance fog, reading `SbFog` (`fog` feature).
+    /// Its per-fragment strength `sb_fog_scale` is 1.
     #[cfg(feature = "fog")]
     Standard,
+    /// [`HookSource::Standard`] with the game's WGSL defining
+    /// `fn sb_fog_scale(world: vec3<f32>, kind: u32) -> f32`, which the
+    /// standard fog multiplies into the strength of the kind (so 0 is clear
+    /// there, 0.5 halves the fog, 1 leaves it). It may read the view's
+    /// group-0 game slots, so per-fragment fog (a height, a density volume, a
+    /// room) comes from the game's own data; `sb_fog`'s signature and
+    /// everything else about the fog are unchanged. Not defined by the game
+    /// anywhere else.
+    #[cfg(feature = "fog")]
+    StandardScaled(String),
 }
 
 /// The uniformity prefix, starboard's group-0 declarations, the view's
@@ -125,7 +138,15 @@ pub fn compose(slots: &crate::GameSlots, hooks: &Hooks, modules: &[Module], game
         None => out.push_str(include_str!("wgsl/fog_default.wgsl")),
         Some(HookSource::Game(source)) => out.push_str(source),
         #[cfg(feature = "fog")]
-        Some(HookSource::Standard) => out.push_str(include_str!("wgsl/fog_standard.wgsl")),
+        Some(HookSource::Standard) => {
+            out.push_str(include_str!("wgsl/fog_standard.wgsl"));
+            out.push_str(include_str!("wgsl/fog_scale_default.wgsl"));
+        }
+        #[cfg(feature = "fog")]
+        Some(HookSource::StandardScaled(scale)) => {
+            out.push_str(include_str!("wgsl/fog_standard.wgsl"));
+            out.push_str(scale);
+        }
     }
     out.push('\n');
     match &hooks.light {
@@ -292,6 +313,40 @@ fn uses(uv: vec2<f32>, p: vec3<f32>) -> f32 {{
             ..Default::default()
         };
         validate(&compose(&GameSlots::default(), &hooks, &ALL, GAME));
+    }
+
+    #[test]
+    #[cfg(feature = "fog")]
+    fn standard_fog_scale_comes_from_the_game_and_defaults_to_one() {
+        let slots = GameSlots {
+            entries: Vec::new(),
+            wgsl: "struct Env { rooms: vec4<f32> };\n\
+                   @group(0) @binding(16) var<uniform> env: Env;\n"
+                .into(),
+        };
+        let hooks = Hooks {
+            fog: Some(HookSource::StandardScaled(
+                "fn sb_fog_scale(world: vec3<f32>, kind: u32) -> f32 {\n\
+                 return clamp(1.0 - env.rooms.x * step(world.y, env.rooms.y), 0.0, 1.0);\n}\n"
+                    .into(),
+            )),
+            ..Default::default()
+        };
+        let text = compose(&slots, &hooks, &ALL, GAME);
+        validate(&text);
+        assert_eq!(text.matches("fn sb_fog_scale").count(), 1);
+        // Without a game scale the standard fog still has one, as 1.0.
+        let plain = Hooks {
+            fog: Some(HookSource::Standard),
+            ..Default::default()
+        };
+        let text = compose(&GameSlots::default(), &plain, &ALL, GAME);
+        validate(&text);
+        assert_eq!(text.matches("fn sb_fog_scale").count(), 1);
+        assert!(text.contains("sb_fog_scale(world, kind)"));
+        // Other hooks never define it.
+        let none = compose(&GameSlots::default(), &Hooks::default(), &ALL, GAME);
+        assert!(!none.contains("sb_fog_scale"));
     }
 
     #[test]
