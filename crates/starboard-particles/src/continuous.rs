@@ -54,14 +54,17 @@
 //!     shape: vec4<f32>,          // kind (0 point, 1 disc, 2 box, 3 line), then radius | half extents | half length
 //!     velocity: vec4<f32>,       // emitter-space velocity xyz (m/s), cone half-angle
 //!     axis: vec4<f32>,           // the velocity's unit direction (0 when still), its speed
-//!     life: vec4<f32>,           // lifetime min, max (s), drag (1/s), ground clearance (m, any sign; used when SB_EMIT_GROUND is set)
+//!     life: vec4<f32>,           // aging rates 1/max life and 1/min life (1/s), drag (1/s), ground clearance (m, any sign; used when SB_EMIT_GROUND is set)
 //!     timing: vec4<f32>,         // looping cycle period (s), cos(half-angle), spawn window start, end (the game's clock)
+//!     recip: vec4<f32>,          // 1/period, 1/slots in use, 1/particles due this frame (simulated), 0
 //!     spawn: vec4<u32>,          // seed, slots in use, ring head and particles due this frame (simulated)
 //!     mode: vec4<u32>,           // mode (0 looping, 1 simulated), fog kind, particles spawned so far (simulated), 0
 //!     size: vec4<f32>,           // up to four sizes (m) over life
 //!     size_at: vec4<f32>,        // their life fractions, rising
+//!     size_inv: vec4<f32>,       // 1 / (size_at[k+1] - size_at[k])
 //!     color: array<vec4<f32>, 4>,// up to four linear rgba over life
 //!     color_at: vec4<f32>,
+//!     color_inv: vec4<f32>,      // the same for colour
 //!     counts: vec4<u32>,         // size keys, colour keys, flags (SB_EMIT_*), 0
 //! };
 //! const SB_EMIT_GROUND: u32 = 1u; // counts.z: keep particles life.w above sb_ground
@@ -83,8 +86,10 @@
 //! fn sb_spawn_point(e: SbEmitter, key: u32) -> vec3<f32>
 //! // A start velocity in emitter space: `velocity` turned within the cone.
 //! fn sb_spawn_velocity(e: SbEmitter, key: u32) -> vec3<f32>
-//! fn sb_particle_life(e: SbEmitter, key: u32) -> f32
-//! // Looping: this slot's age and life at time t, and the cycle it is in
+//! // A particle's aging rate (1 / its lifetime): uniform between the two
+//! // rates in `life`, so lifetimes are weighted towards the short end.
+//! fn sb_particle_rate(e: SbEmitter, key: u32) -> f32
+//! // Looping: this slot's age, aging rate at time t, and the cycle it is in
 //! // (age < 0: the slot is between lives and draws nothing).
 //! fn sb_loop_age(e: SbEmitter, local: u32, t: f32) -> vec3<f32>
 //! // Keys over a life fraction in 0..1, linear between keys.
@@ -96,14 +101,14 @@
 //! fn sb_clear_ground(p: vec3<f32>, e: SbEmitter) -> vec3<f32>
 //! // The standard recipe, in pieces a game recipe may call:
 //! fn sb_loop_update(i, e, local, slot)    fn sb_sim_update(i, e, local, slot)
-//! fn sb_continuous_write(i, e, slot, p, age, life)
+//! fn sb_continuous_write(i, e, slot, p, age, rate)
 //! fn sb_continuous_update(i, local, slot)
 //! ```
 //!
 //! The standard recipe writes, per slot: `transform` (placement and
 //! size: a uniform scale with the position in the last column), `color`
-//! (over life, linear) and `params` = (age, lifetime,
-//! `bitcast<f32>(fog kind)`, emitter index). Dead or waiting slots are
+//! (over life, linear) and `params` = (age, aging rate
+//! (1 / lifetime), `bitcast<f32>(fog kind)`, emitter index). Dead or waiting slots are
 //! hidden with `sb_hide`. Any [`crate::base::DrawRecipe`] can draw them;
 //! [`billboard`] is a ready one: hard-edged, depth-tested, lit through
 //! `sb_light` (or not) and fogged through `sb_fog` with the emitter's kind
