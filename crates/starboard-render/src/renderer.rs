@@ -104,6 +104,8 @@ struct PostChain {
 pub(crate) struct ViewState {
     settings: ViewSettings,
     slots: GameSlots,
+    /// [`GameSlots::identity`], computed once.
+    slots_identity: u64,
     shown: [u32; 2],
     layout: wgpu::BindGroupLayout,
     group: Option<wgpu::BindGroup>,
@@ -366,6 +368,7 @@ impl ViewState {
             input: &self.input,
             frame_layout: &self.layout,
             game_slots: &self.slots,
+            slots_identity: self.slots_identity,
             frame_group: self.group.as_ref().expect("checked before the frame"),
         }
     }
@@ -506,7 +509,18 @@ impl ViewState {
     /// Works out every step's formats and sizes, makes the targets between
     /// steps and tells the steps. Fails when the chain cannot reach the
     /// output (see [`ViewSettings::output_format`]).
+    /// Builds the chain's plan and targets. A chain that fails stays dirty,
+    /// so that every render reports why instead of carrying on with half a
+    /// plan.
     fn rebuild_post(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
+        let result = scoped(device, || self.plan_post(device, queue));
+        if result.is_err() {
+            self.post.dirty = true;
+        }
+        result
+    }
+
+    fn plan_post(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
         self.post.dirty = false;
         self.post.plan.clear();
         let mut format = self.settings.hdr_format;
@@ -667,6 +681,7 @@ impl Renderer {
             .egui_filter()
             .map(|filter| egui.register_native_texture(device, &egui_view, filter));
         let mut state = ViewState {
+            slots_identity: slots.identity(),
             slots,
             shown,
             layout,
@@ -913,11 +928,32 @@ impl Renderer {
     /// scene. A view in `reuse_scene` that is not among `views` is ignored.
     ///
     /// # Errors
-    /// Nothing is submitted when any view fails: the frame is dropped whole
-    /// and views keep their previous output (a game that shows the `Err`
-    /// instead of carrying on sees a stale picture only until it fixes the
-    /// cause). A failed frame leaves state consistent: the next render
-    /// starts as usual, and a post chain that failed to build is rebuilt.
+    /// Every failure is an `Err`, none is only logged: a removed view, slots
+    /// not set, a post chain that cannot reach the output, a feature or step
+    /// returning `Err`, and (natively) a wgpu validation error raised while
+    /// the frame was built and submitted, such as a bad pipeline or pass in a
+    /// post step or a `Composite` shader that does not compile. Those are
+    /// caught with a validation error scope around the whole call, so
+    /// wgpu's uncaptured error handler does not see them; a game's own
+    /// scope around `render` still works (this one is inside it). In the
+    /// browser the scope's result cannot be waited for, so there a
+    /// validation error reaches the console, not the `Err`.
+    ///
+    /// When an `Err` returns before the frame was submitted, nothing was
+    /// drawn and the views keep their previous output; after a validation
+    /// error the frame was submitted but its commands may have been dropped,
+    /// so the output may be stale too. A failed frame leaves the renderer
+    /// usable: the next render starts as usual, and a post chain that failed
+    /// to build is built again (so that every frame says why, until the chain
+    /// is replaced with [`Self::set_post`] or the cause is gone).
+    ///
+    /// The core never swallows an error. What to do with the `Err` is the
+    /// game's: a game that only logs it (the usual `if let Err(e) = ...
+    /// { log::error!(...) }` in an update loop) keeps showing the last good
+    /// picture, which looks like stale frames, so log it once per cause or
+    /// show it (an overlay, a failing test or capture) and repair or replace
+    /// the offending feature or chain; there is nothing to reset in the
+    /// renderer.
     pub fn render_with(
         &mut self,
         input: &FrameInput,
@@ -925,6 +961,25 @@ impl Renderer {
         reuse_scene: &[ViewId],
         egui: &mut egui_wgpu::Renderer,
     ) -> Result<()> {
+        let device = self.device.clone();
+        let drawn = scoped(&device, || {
+            self.render_frame(input, views, reuse_scene, egui)
+        })?;
+        // The scene is held once the work that draws it was submitted
+        // without an error.
+        for view in drawn {
+            self.view_mut(view).scene_held = true;
+        }
+        Ok(())
+    }
+
+    fn render_frame(
+        &mut self,
+        input: &FrameInput,
+        views: &[ViewFrame],
+        reuse_scene: &[ViewId],
+        egui: &mut egui_wgpu::Renderer,
+    ) -> Result<Vec<ViewId>> {
         if let Some(timing) = &mut self.timing {
             timing.timer.begin_sampled(input.frame, timing.every);
             // A reading that arrived belongs to the frame that was measured.
@@ -986,14 +1041,10 @@ impl Renderer {
             timing.timer.end(&mut encoder);
         }
         self.queue.submit([encoder.finish()]);
-        // The scene is held once the work that draws it was submitted.
-        for view in drawn {
-            self.view_mut(view).scene_held = true;
-        }
         if let Some(timing) = &mut self.timing {
             timing.timer.submitted();
         }
-        Ok(())
+        Ok(drawn)
     }
 
     /// Whether the view holds the scene of an earlier render, so that
@@ -1093,6 +1144,29 @@ impl Renderer {
             .output
             .view_format()
             .map(|_| &state.output.egui_view)
+    }
+}
+
+/// Runs `work` inside a wgpu validation error scope and turns what the scope
+/// caught into an `Err` (the work's own `Err` first). Natively the scope's
+/// result is ready at once; where it is not (the browser) it is dropped.
+fn scoped<T>(device: &wgpu::Device, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = work();
+    let mut caught = std::pin::pin!(device.pop_error_scope());
+    let error = match caught
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(error) => error,
+        Poll::Pending => None,
+    };
+    let value = result?;
+    match error {
+        Some(error) => bail!("wgpu rejected the frame: {error}"),
+        None => Ok(value),
     }
 }
 

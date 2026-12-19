@@ -703,6 +703,45 @@ mod fog {
         // Before any set_fog the standard hook fogs nothing.
         assert_eq!(fogged("SB_SURFACE", on, None), [1.0, 0.0, 0.0, 1.0]);
     }
+
+    #[test]
+    fn a_game_supplied_scale_shapes_the_standard_fog_per_fragment() {
+        if gpu().is_none() {
+            eprintln!("skipped: no GPU adapter on this machine");
+            return;
+        }
+        let blue = Vec3::new(0.0, 0.0, 1.0);
+        let fog = StandardFog::linear(blue, 0.0, 20.0);
+        // Half of the half-way fog (0.5 * 0.5), and none for kind 40.
+        let scaled = Some(HookSource::StandardScaled(
+            "fn sb_fog_scale(world: vec3<f32>, kind: u32) -> f32 {\n\
+             if (kind == 40u) { return 0.0; }\n\
+             return 0.5;\n}\n"
+                .into(),
+        ));
+        assert_eq!(
+            fogged("SB_SURFACE", scaled.clone(), Some(fog)),
+            [0.75, 0.0, 0.25, 1.0]
+        );
+        assert_eq!(
+            fogged("40u", scaled.clone(), Some(fog)),
+            [1.0, 0.0, 0.0, 1.0]
+        );
+        // A scale of one is the plain standard fog.
+        let one = Some(HookSource::StandardScaled(
+            "fn sb_fog_scale(world: vec3<f32>, kind: u32) -> f32 { return 1.0; }".into(),
+        ));
+        assert_eq!(
+            fogged("SB_SURFACE", one, Some(fog)),
+            fogged("SB_SURFACE", Some(HookSource::Standard), Some(fog))
+        );
+        // The per-kind table still applies, then the scale on top.
+        let fog = fog.with_kind(starboard_render::wgsl::SB_PARTICLE, 0.5);
+        assert_eq!(
+            fogged("SB_PARTICLE", scaled, Some(fog)),
+            [0.875, 0.0, 0.125, 1.0]
+        );
+    }
 }
 
 mod post_chain {
@@ -2026,6 +2065,8 @@ mod frame_steps {
         /// Fails its encodes (or its resize) on demand.
         pub fail: Arc<Mutex<bool>>,
         pub format: Option<wgpu::TextureFormat>,
+        /// Makes a pipeline that does not fit the pass it draws into.
+        pub bad_target: bool,
     }
     impl AddFrame {
         pub fn new() -> (Self, Arc<Mutex<u32>>, Arc<Mutex<bool>>) {
@@ -2037,6 +2078,7 @@ mod frame_steps {
                     encodes: encodes.clone(),
                     fail: fail.clone(),
                     format: None,
+                    bad_target: false,
                 },
                 encodes,
                 fail,
@@ -2078,7 +2120,11 @@ mod frame_steps {
                         entry_point: Some("fs"),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
-                            format: self.output_format(setup),
+                            format: if self.bad_target {
+                                wgpu::TextureFormat::Rgba8Unorm
+                            } else {
+                                self.output_format(setup)
+                            },
                             blend: Some(wgpu::BlendState {
                                 color: add,
                                 alpha: add,
@@ -2377,4 +2423,255 @@ fn sync_applies_the_size_before_the_first_render() {
     render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
     assert_eq!(counts.lock().unwrap().resizes, 2);
     assert_eq!(renderer.texture_id(view), Some(id));
+}
+
+#[test]
+fn glam_is_reexported_so_a_game_can_match_the_version() {
+    let v: starboard_render::glam::Vec3 = glam::Vec3::new(1.0, 2.0, 3.0);
+    let camera = ViewCamera {
+        view: starboard_render::glam::Mat4::IDENTITY,
+        projection: glam::Mat4::IDENTITY,
+        eye: v,
+    };
+    assert_eq!(camera.eye.y, 2.0);
+}
+
+#[test]
+fn pipeline_keys_tell_views_with_different_slots_apart() {
+    use starboard_render::pipeline::PipelineKey;
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let entry = wgpu::BindGroupLayoutEntry {
+        binding: 16,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let slots = |name: &str| GameSlots {
+        entries: vec![entry],
+        wgsl: format!(
+            "struct Env {{ v: vec4<f32> }};\n@group(0) @binding(16) var<uniform> {name}: Env;\n"
+        ),
+    };
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let make = |gpu: &mut Gpu, renderer: &mut Renderer, slots: GameSlots| {
+        let given = !slots.entries.is_empty();
+        let view = renderer
+            .create_view(hdr_settings(1), slots, &mut gpu.egui)
+            .unwrap();
+        renderer.set_shown_size(view, [2, 2]);
+        if given {
+            renderer
+                .set_slots(
+                    view,
+                    &[wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                )
+                .unwrap();
+        }
+        let key = Arc::new(Mutex::new(None));
+        renderer.add_feature(view, Box::new(KeyProbe(key.clone())), 0);
+        render_one(gpu, renderer, view, [0.0; 4]).unwrap();
+        let key = key.lock().unwrap().expect("prepared");
+        (view, key)
+    };
+    let (_, a) = make(&mut gpu, &mut renderer, slots("env"));
+    let (_, b) = make(&mut gpu, &mut renderer, slots("other"));
+    let (_, c) = make(&mut gpu, &mut renderer, slots("env"));
+    let (none, plain) = make(&mut gpu, &mut renderer, GameSlots::default());
+    // Same slots, same key; different slots, different keys.
+    assert_eq!(a, c);
+    assert_ne!(a, b);
+    assert_ne!(a, plain);
+    // The rest of the key is the settings'; a view without slots keeps the
+    // key `PipelineKey::new` always gave.
+    assert_eq!(plain, PipelineKey::new(&hdr_settings(1)));
+    assert_eq!(
+        a,
+        PipelineKey::for_slots(&hdr_settings(1), &slots("env")),
+        "for_slots matches what the view reports"
+    );
+    assert_eq!(
+        plain,
+        PipelineKey::for_slots(&hdr_settings(1), renderer.game_slots(none))
+    );
+    // Entries count as well as text.
+    let mut wider = slots("env");
+    wider.entries[0].visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    assert_ne!(wider.identity(), slots("env").identity());
+    assert_eq!(slots("env").identity(), slots("env").identity());
+}
+
+/// Notes the pipeline key of the view it is prepared on.
+struct KeyProbe(Arc<Mutex<Option<starboard_render::pipeline::PipelineKey>>>);
+impl RenderFeature for KeyProbe {
+    fn prepare(&mut self, ctx: &mut PrepareCtx<'_>) -> Result<()> {
+        *self.0.lock().unwrap() = Some(ctx.view.pipeline_key());
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failing_step_is_an_error_and_a_later_frame_works() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let view = renderer
+        .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+        .unwrap();
+    renderer.set_shown_size(view, [2, 2]);
+    renderer.add_feature(
+        view,
+        Box::new(Fullscreen::new(
+            Stage::Opaque,
+            "vec4<f32>(0.5, 0.25, 0.0, 1.0)",
+        )),
+        0,
+    );
+    let (step, _, fail) = frame_steps::AddFrame::new();
+    renderer.set_post(view, vec![Box::new(step)]);
+    let go = |gpu: &mut Gpu, renderer: &mut Renderer, n: u64| {
+        renderer.render(&frame_input(n), &[frame(view, [0.0; 4])], &mut gpu.egui)
+    };
+    go(&mut gpu, &mut renderer, 1).unwrap();
+    assert_eq!(centre(&gpu, &renderer, view)[0], 0.625);
+    // The step fails: the call says so, every frame it does.
+    *fail.lock().unwrap() = true;
+    for n in 2..4 {
+        let error = go(&mut gpu, &mut renderer, n).unwrap_err();
+        assert!(format!("{error:#}").contains("told to fail"), "{error:#}");
+    }
+    // Nothing was drawn for the failed frames; the next good one is right.
+    assert_eq!(centre(&gpu, &renderer, view)[0], 0.625);
+    *fail.lock().unwrap() = false;
+    go(&mut gpu, &mut renderer, 4).unwrap();
+    assert_eq!(centre(&gpu, &renderer, view)[0], 1.0);
+}
+
+#[test]
+fn a_chain_that_cannot_be_built_stays_an_error_until_it_is_replaced() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let view = renderer
+        .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+        .unwrap();
+    renderer.set_shown_size(view, [2, 2]);
+    renderer.add_feature(
+        view,
+        Box::new(Fullscreen::new(
+            Stage::Opaque,
+            "vec4<f32>(0.5, 0.25, 0.0, 1.0)",
+        )),
+        0,
+    );
+    let go = |gpu: &mut Gpu, renderer: &mut Renderer, n: u64| {
+        renderer.render(&frame_input(n), &[frame(view, [0.0; 4])], &mut gpu.egui)
+    };
+    // A last step writing the wrong format: refused when the chain is built,
+    // and refused again, not skipped, on every frame after.
+    let (mut wrong, _, _) = frame_steps::AddFrame::new();
+    wrong.format = Some(wgpu::TextureFormat::Rgba8Unorm);
+    renderer.set_post(view, vec![Box::new(wrong)]);
+    for n in 1..4 {
+        let error = go(&mut gpu, &mut renderer, n).unwrap_err();
+        assert!(format!("{error:#}").contains("last post step"), "{error:#}");
+    }
+    let (good, _, _) = frame_steps::AddFrame::new();
+    renderer.set_post(view, vec![Box::new(good)]);
+    go(&mut gpu, &mut renderer, 4).unwrap();
+    assert_eq!(centre(&gpu, &renderer, view)[0], 0.5 + 0.5);
+    // `sync` reports the same failure before any frame.
+    let (mut wrong, _, _) = frame_steps::AddFrame::new();
+    wrong.format = Some(wgpu::TextureFormat::Rgba8Unorm);
+    renderer.set_post(view, vec![Box::new(wrong)]);
+    assert!(renderer.sync(view, &mut gpu.egui).is_err());
+    assert!(go(&mut gpu, &mut renderer, 5).is_err());
+}
+
+#[test]
+fn a_wgpu_validation_error_in_a_step_is_an_error_not_a_stale_frame() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let view = renderer
+        .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+        .unwrap();
+    renderer.set_shown_size(view, [2, 2]);
+    renderer.add_feature(
+        view,
+        Box::new(Fullscreen::new(
+            Stage::Opaque,
+            "vec4<f32>(0.5, 0.25, 0.0, 1.0)",
+        )),
+        0,
+    );
+    let go = |gpu: &mut Gpu, renderer: &mut Renderer, n: u64| {
+        renderer.render(&frame_input(n), &[frame(view, [0.0; 4])], &mut gpu.egui)
+    };
+    let (good, _, _) = frame_steps::AddFrame::new();
+    renderer.set_post(view, vec![Box::new(good)]);
+    go(&mut gpu, &mut renderer, 1).unwrap();
+    // A pipeline whose target does not match the pass it draws into.
+    let (mut broken, _, _) = frame_steps::AddFrame::new();
+    broken.bad_target = true;
+    renderer.set_post(view, vec![Box::new(broken)]);
+    let error = go(&mut gpu, &mut renderer, 2).unwrap_err();
+    assert!(format!("{error:#}").contains("wgpu"), "{error:#}");
+    // The renderer is fine afterwards, with a good chain.
+    let (good, _, _) = frame_steps::AddFrame::new();
+    renderer.set_post(view, vec![Box::new(good)]);
+    go(&mut gpu, &mut renderer, 3).unwrap();
+    assert_eq!(centre(&gpu, &renderer, view)[0], 0.5 + 0.375);
+    // A game's own error scope around render still sees nothing extra.
+    gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    go(&mut gpu, &mut renderer, 4).unwrap();
+    assert!(pollster::block_on(gpu.device.pop_error_scope()).is_none());
+}
+
+#[cfg(feature = "post")]
+#[test]
+fn a_composite_shader_that_does_not_compile_is_an_error() {
+    use starboard_render::post::composite::{Composite, CompositeSettings};
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let view = renderer
+        .create_view(
+            ViewSettings {
+                output_format: wgpu::TextureFormat::Rgba8Unorm,
+                output: Output::Texture,
+                ..Default::default()
+            },
+            GameSlots::default(),
+            &mut gpu.egui,
+        )
+        .unwrap();
+    renderer.set_shown_size(view, [4, 4]);
+    let broken = Composite::for_device(
+        &gpu.device,
+        CompositeSettings {
+            grade: Some("fn sb_grade(c: vec3<f32>) -> vec3<f32> { return not_defined(c); }".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    renderer.set_post(view, vec![Box::new(broken)]);
+    let go = |gpu: &mut Gpu, renderer: &mut Renderer, n: u64| {
+        renderer.render(&frame_input(n), &[frame(view, [0.5; 4])], &mut gpu.egui)
+    };
+    let error = go(&mut gpu, &mut renderer, 1).unwrap_err();
+    assert!(format!("{error:#}").contains("wgpu"), "{error:#}");
+    // Still an error on the next frame, then fixed by a good grade.
+    assert!(go(&mut gpu, &mut renderer, 2).is_err());
+    let good = Composite::for_device(&gpu.device, CompositeSettings::default()).unwrap();
+    renderer.set_post(view, vec![Box::new(good)]);
+    go(&mut gpu, &mut renderer, 3).unwrap();
 }

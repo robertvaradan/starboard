@@ -228,6 +228,20 @@ pub struct GameSlots {
     pub wgsl: String,
 }
 
+impl GameSlots {
+    /// A number that is equal for equal slots (layout entries and WGSL) in
+    /// this process. Pipelines cached per view
+    /// ([`crate::pipeline::PipelineKey`]) tell views with different slots
+    /// apart by it. The renderer computes it once, when the view is made.
+    pub fn identity(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.entries.hash(&mut hasher);
+        self.wgsl.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewCamera {
     pub view: Mat4,
@@ -295,6 +309,9 @@ pub struct ViewCtx<'a> {
     /// shaders for the view without the game passing them again. A borrow;
     /// nothing is copied per frame.
     pub game_slots: &'a GameSlots,
+    /// [`GameSlots::identity`] of `game_slots`, computed when the view was
+    /// made.
+    pub slots_identity: u64,
     pub frame_group: &'a wgpu::BindGroup,
 }
 impl ViewCtx<'_> {
@@ -339,9 +356,10 @@ impl ViewCtx<'_> {
         }
     }
 
-    /// What pipelines for this view must match; see [`crate::pipeline`].
+    /// What pipelines for this view must match; see [`crate::pipeline`]:
+    /// the view's formats, sample count, depth direction and game slots.
     pub fn pipeline_key(&self) -> crate::pipeline::PipelineKey {
-        crate::pipeline::PipelineKey::new(self.settings)
+        crate::pipeline::PipelineKey::with_slots_identity(self.settings, self.slots_identity)
     }
 }
 

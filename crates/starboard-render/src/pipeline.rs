@@ -1,5 +1,7 @@
 //! A small pipeline cache keyed by what a view's settings fix about a
-//! pipeline: colour format, depth format, sample count and depth direction.
+//! pipeline: colour format, depth format, sample count, depth direction and
+//! the view's game slots (their layout and WGSL, which every shader
+//! composed for the view includes).
 //!
 //! A game feature owns its caches (drawing takes `&self`, so pipelines are
 //! made in `prepare` or `resize`, where the feature is `&mut`). Two views
@@ -16,7 +18,7 @@
 //!     if let Some(pipeline) = self.cache.get(&ctx.view) { pass.set_pipeline(pipeline); /* ... */ }
 //! }
 //! ```
-use crate::view::{DepthConvention, ViewCtx, ViewSettings};
+use crate::view::{DepthConvention, GameSlots, ViewCtx, ViewSettings};
 use std::collections::HashMap;
 
 /// What a pipeline drawing in a view's scene pass must match.
@@ -28,14 +30,29 @@ pub struct PipelineKey {
     pub samples: u32,
     /// True for [`DepthConvention::ReverseZInfinite`].
     pub reverse_z: bool,
+    /// [`GameSlots::identity`] of the view: its group 0 layout and WGSL, so
+    /// two views that differ only in their slots do not share a pipeline.
+    pub slots: u64,
 }
 impl PipelineKey {
+    /// The key of a view without game slots. For one with slots use
+    /// [`Self::for_slots`], or take [`ViewCtx::pipeline_key`], which has it
+    /// from the view at no cost.
     pub fn new(settings: &ViewSettings) -> Self {
+        Self::for_slots(settings, &GameSlots::default())
+    }
+    /// The key of a view made with `settings` and `slots`
+    /// (`Renderer::game_slots(view)`); equal to [`ViewCtx::pipeline_key`].
+    pub fn for_slots(settings: &ViewSettings, slots: &GameSlots) -> Self {
+        Self::with_slots_identity(settings, slots.identity())
+    }
+    pub(crate) fn with_slots_identity(settings: &ViewSettings, slots: u64) -> Self {
         Self {
             hdr_format: settings.hdr_format,
             depth_format: settings.depth_format,
             samples: settings.samples,
             reverse_z: matches!(settings.depth, DepthConvention::ReverseZInfinite { .. }),
+            slots,
         }
     }
     /// The compare function for ordinary geometry.

@@ -361,7 +361,7 @@ impl Particles {
         Self::with_prelude(
             setup.device,
             prelude,
-            PipelineKey::new(setup.settings),
+            PipelineKey::for_slots(setup.settings, setup.game_slots),
             config,
             slots,
             hooks,

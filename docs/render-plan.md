@@ -68,7 +68,11 @@ The game chooses every setting:
 
 **Scene depth in pass B** (soft particles, depth fades): `DrawCtx::scene_depth` is `Some` in `Refract` and `Transparent` on frames where a feature called `request_scene_depth`, and `None` otherwise and in pass A. It is a copy, in the view's depth convention (cleared value means nothing drawn), so pass B can read it while it depth-tests against the live depth. The depth format must be `Depth32Float` or `Depth16Unorm`; `store_depth` does not matter. A shader declares it as `texture_depth_2d` with one sample and `texture_depth_multisampled_2d` with more (`ViewCtx::scene_depth_wgsl_type()`, `DrawCtx::scene_depth_multisampled()`), reads it with `textureLoad` (no filtering sampler), and the bind group layout entry comes from `ViewCtx::scene_depth_layout_entry(binding, visibility)`. `Renderer::has_scene_depth(view)` tells whether the texture exists.
 
-A `RenderFeature` can `prepare`, `encode` and `draw`, and is told when the view is resized. Draw contexts expose formats, sample count, depth convention and group 0, so game pipelines match the view; `PipelineCache` keys a feature's pipelines by those settings, so two views that differ get one each.
+A `RenderFeature` can `prepare`, `encode` and `draw`, and is told when the view is resized. Draw contexts expose formats, sample count, depth convention and group 0, so game pipelines match the view; `PipelineCache` keys a feature's pipelines by those settings and by the view's game slots (`GameSlots::identity`, a hash of their layout entries and WGSL made once when the view is created), so two views that differ in either get one each. `PipelineKey::new(settings)` is the key of a view without slots; `PipelineKey::for_slots(settings, slots)` equals `ViewCtx::pipeline_key()`.
+
+**Errors.** `Renderer::render` and `render_with` return `Err` for every failure; the core never only logs. Natively a wgpu validation error raised while the frame is built and submitted (a bad pipeline or pass in a post step, a `Composite` shader that does not compile) is caught by an error scope around the call and returned as `Err` (in the browser the scope cannot be waited for, so those reach the console). A post chain that fails to build stays dirty, so every frame reports the cause until `set_post` replaces it. A game that only logs the `Err` keeps showing the last good picture, which looks like stale frames: it should show or count the error and repair the feature or chain; there is nothing to reset in the renderer.
+
+**Maths types.** `starboard_render::glam` (and `starboard_particles::glam`) re-exports the glam the API is built on (0.30); a game on another version uses the re-export or converts at the boundary.
 
 A view costs its targets, three small uniform buffers and one bind group. Nothing is created per frame but the passes, bind groups are remade only on a slot swap, and nothing waits on the GPU, so a small second view (a camera feed) adds almost nothing.
 
@@ -89,7 +93,7 @@ Bindings 16 and up are the view's `GameSlots`, declared at creation. Their resou
 6. the game's source
 
 The text is stable for the same inputs, so composed shaders can be hashed. Library modules: `Noise`, `Camera` (depth-convention helpers, world position from depth, view rays), `Transform` (quaternions, placement) and `Shadow` (with `shadows`). Every composed shader is validated with naga in the tests. The hooks:
-- `sb_fog(color, world, kind: u32) -> vec3`. The default returns `color` unchanged. The standard distance fog is an opt-in implementation; a game can also supply its own.
+- `sb_fog(color, world, kind: u32) -> vec3`. The default returns `color` unchanged. The standard distance fog is an opt-in implementation; a game can also supply its own. With `HookSource::StandardScaled(wgsl)` the standard fog also calls the game's `sb_fog_scale(world, kind) -> f32` and multiplies it into the kind's strength (`Standard` uses a scale of 1), so per-fragment strength comes from the game's own group-0 data while `sb_fog` keeps its signature.
 - `sb_light(albedo, normal, world, kind: u32) -> vec3`. The default is sun plus ambient from group 0.
 - `sb_sky(direction) -> vec3`. The default returns black and exists only with the `sky` feature (or a game-supplied definition).
 
