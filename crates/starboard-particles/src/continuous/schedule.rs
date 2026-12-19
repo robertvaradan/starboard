@@ -79,7 +79,7 @@ impl<T> Schedule<T> {
     /// every entry exactly once. A seek back is the caller's to handle with
     /// [`Self::alive`]; `from >= to` and NaNs give nothing.
     pub fn due(&self, from: f32, to: f32, out: &mut Vec<usize>) {
-        if !(from < to) || self.entries.is_empty() {
+        if from.partial_cmp(&to) != Some(std::cmp::Ordering::Less) || self.entries.is_empty() {
             return;
         }
         let (from, to) = (f64::from(from), f64::from(to));
@@ -142,7 +142,7 @@ impl<T> Schedule<T> {
         let mut hits: Vec<(f64, usize, f32)> = Vec::new();
         for (index, (_, entry)) in self.entries.iter().enumerate() {
             let duration = duration(entry);
-            if !(duration > 0.0) || !duration.is_finite() {
+            if duration.is_nan() || duration <= 0.0 || !duration.is_finite() {
                 continue;
             }
             let duration = f64::from(duration);

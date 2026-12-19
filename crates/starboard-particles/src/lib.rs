@@ -22,7 +22,6 @@
 //! `continuous` (feature `continuous`).
 pub mod base;
 #[cfg(feature = "continuous")]
-#[allow(unused_variables, dead_code, clippy::ptr_arg)]
 pub mod continuous;
 #[cfg(feature = "oneshot")]
 pub mod oneshot;
