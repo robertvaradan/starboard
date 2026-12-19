@@ -151,7 +151,7 @@ fn guard_the_continuous_text() {
     let text = [cw::EMITTER_BINDING, cw::HELPERS].concat();
     assert_eq!(
         fingerprint(&text),
-        15_281_951_358_553_888_771,
+        5_916_758_495_577_798_127,
         "{}",
         text.len()
     );
@@ -190,6 +190,7 @@ fn desc(shape: Shape) -> EmitterDesc {
         drag: 0.0,
         acceleration: Vec3::ZERO,
         ground_hit: GroundHit::Keep,
+        snap_to_ground: None,
         ground: None,
         size: OverLife(vec![(0.0, 0.1), (0.5, 0.4), (1.0, 0.0)]),
         color: OverLife(vec![
@@ -1032,4 +1033,112 @@ fn looping_particles_rest_on_the_ground_or_end_there() {
             "{hit:?}: {resting} resting of {shown}"
         );
     }
+}
+
+// ----- Spawning on the ground -----
+
+#[test]
+fn snapped_spawn_points_lie_on_the_ground_plus_the_offset() {
+    let ground = |xz: Vec2| 0.25 * xz.x + 0.5 * xz.y;
+    let world = World {
+        wind: &|_, _| Vec3::ZERO,
+        ground: &ground,
+    };
+    for shape in [
+        Shape::Disc { radius: 3.0 },
+        Shape::Box {
+            half_extents: Vec3::new(2.0, 5.0, 1.0),
+        },
+        Shape::Line { length: 6.0 },
+    ] {
+        let mut d = desc(shape);
+        // Standing still: a particle is where it was born.
+        d.velocity = Vec3::ZERO;
+        d.drag = 0.0;
+        d.snap_to_ground = Some(0.3);
+        d.validate().unwrap();
+        let e = gpu(&d);
+        let frame = looping_frame(&world, 9.0);
+        let (mut spread_x, mut seen) = ((f32::MAX, f32::MIN), 0);
+        for l in 0..d.slots_in_use() {
+            let s = r::loop_state(&e, &frame, l);
+            if s[20] <= 0.0 {
+                continue;
+            }
+            seen += 1;
+            assert_eq!(
+                s[13],
+                ground(Vec2::new(s[12], s[14])) + 0.3,
+                "{shape:?}: {s:?}"
+            );
+            spread_x = (spread_x.0.min(s[12]), spread_x.1.max(s[12]));
+        }
+        assert!(seen > 10, "{shape:?}: {seen}");
+        assert!(spread_x.1 - spread_x.0 > 0.5, "an area, not a point");
+        // Off: the shape's own heights (the placement lifts everything by 2).
+        d.snap_to_ground = None;
+        let e = gpu(&d);
+        let all: Vec<f32> = (0..d.slots_in_use())
+            .map(|l| r::loop_state(&e, &frame, l))
+            .filter(|s| s[20] > 0.0)
+            .map(|s| s[13])
+            .collect();
+        assert!(all.iter().all(|y| (2.0 - 5.0..=2.0 + 5.0).contains(y)));
+    }
+}
+
+#[test]
+fn snapped_spawns_follow_the_ground_in_simulated_mode_and_skip_missing_ground() {
+    let ground = |xz: Vec2| 0.25 * xz.x;
+    let mut d = faller(GroundHit::Keep);
+    d.shape = Shape::Line { length: 8.0 };
+    d.velocity = Vec3::ZERO;
+    d.acceleration = Vec3::ZERO;
+    d.ground = None;
+    d.snap_to_ground = Some(1.5);
+    d.rate = Rate::Constant(20.0);
+    d.budget = 16;
+    d.lifetime = [5.0, 5.0];
+    let sloped = World {
+        wind: &|_, _| Vec3::ZERO,
+        ground: &ground,
+    };
+    let history = run_sim(&d, &sloped, 20, 0.1);
+    let last = history.last().unwrap();
+    let live: Vec<_> = last.states.iter().filter(|s| s[21] > 0.0).collect();
+    assert!(live.len() >= 10, "{}", live.len());
+    for s in live {
+        assert_eq!(s[13], ground(Vec2::new(s[12], s[14])) + 1.5, "{s:?}");
+    }
+    // No ground under the emitter: the shape's own height (0), untouched.
+    let none = World::calm();
+    let last = run_sim(&d, &none, 20, 0.1).pop().unwrap();
+    assert!(
+        last.states
+            .iter()
+            .filter(|s| s[21] > 0.0)
+            .all(|s| s[13] == 0.0)
+    );
+}
+
+#[test]
+fn spawning_on_the_ground_is_checked() {
+    let mut d = EmitterDesc {
+        snap_to_ground: Some(f32::NAN),
+        ..EmitterDesc::default()
+    };
+    assert!(d.validate().is_err());
+    d.snap_to_ground = Some(0.0);
+    assert!(d.validate().is_ok());
+    // Killed on touching the ground at 0.2: a particle born at 0.1 or 0.2
+    // above it would end as it is born.
+    d.ground = Some(0.2);
+    d.ground_hit = GroundHit::Kill;
+    d.snap_to_ground = Some(0.2);
+    assert!(d.validate().is_err());
+    d.snap_to_ground = Some(0.5);
+    assert!(d.validate().is_ok());
+    d.ground_hit = GroundHit::default();
+    d.snap_to_ground = Some(0.0);
+    assert!(d.validate().is_ok(), "settling lifts it instead");
 }

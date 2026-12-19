@@ -34,6 +34,7 @@ struct SbEmitter {
 const SB_EMIT_GROUND: u32 = 1u;
 const SB_EMIT_RESET: u32 = 2u;
 const SB_EMIT_ACCEL: u32 = 4u;
+const SB_EMIT_SNAP: u32 = 8u;
 const SB_HIT_KEEP: u32 = 0u;
 const SB_HIT_SETTLE: u32 = 1u;
 const SB_HIT_KILL: u32 = 2u;
@@ -193,6 +194,13 @@ fn sb_clear_ground(p: vec3<f32>, e: SbEmitter) -> vec3<f32> {
 fn sb_accel_move(g: vec3<f32>, a: vec3<f32>, t: f32) -> vec3<f32> {
     return g * t + a * 0.5 * t * t;
 }
+// A spawn point moved to the ground's height at its x and z plus the emitter's offset (when it snaps).
+fn sb_snap_to_ground(p: vec3<f32>, e: SbEmitter) -> vec3<f32> {
+    if (e.counts.z & SB_EMIT_SNAP) == 0u { return p; }
+    let g = sb_ground(p.xz);
+    if g <= SB_NO_GROUND { return p; }
+    return vec3<f32>(p.x, g + e.hit.z, p.z);
+}
 // The height the emitter keeps particles above at `p` (SB_NO_GROUND: none).
 fn sb_ground_floor(p: vec3<f32>, e: SbEmitter) -> f32 {
     if (e.counts.z & SB_EMIT_GROUND) == 0u { return SB_NO_GROUND; }
@@ -222,7 +230,7 @@ fn sb_loop_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
     let a = sb_loop_age(e, local, t);
     if a.x < 0.0 { sb_hide(slot); return; }
     let key = sb_loop_key(e, local, a.z);
-    let p0 = (i.transform * vec4<f32>(sb_spawn_point(e, key), 1.0)).xyz;
+    let p0 = sb_snap_to_ground((i.transform * vec4<f32>(sb_spawn_point(e, key), 1.0)).xyz, e);
     let v0 = (i.transform * vec4<f32>(sb_spawn_velocity(e, key), 0.0)).xyz;
     var w = vec3<f32>(0.0);
     if e.life.z > 0.0 { w = sb_wind(p0, t - a.x); }
@@ -264,7 +272,7 @@ fn sb_sim_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
         let key = sb_sim_key(e, serial);
         rate = sb_particle_rate(e, key);
         step = dt * (1.0 - (f32(j) + sb_rng(key, SB_STREAM_TIME)) * e.recip.z);
-        p = (i.transform * vec4<f32>(sb_spawn_point(e, key), 1.0)).xyz;
+        p = sb_snap_to_ground((i.transform * vec4<f32>(sb_spawn_point(e, key), 1.0)).xyz, e);
         v = (i.transform * vec4<f32>(sb_spawn_velocity(e, key), 0.0)).xyz;
         g = vec3<f32>(0.0);
         landed = -1.0;

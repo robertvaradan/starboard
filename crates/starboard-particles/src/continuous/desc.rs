@@ -267,6 +267,13 @@ pub struct EmitterDesc {
     /// What a particle does on reaching the ground; unused without
     /// `ground`.
     pub ground_hit: GroundHit,
+    /// Spawn on the ground: each particle's spawn point is moved to the
+    /// height of `sb_ground` at its own x and z plus this offset (metres),
+    /// replacing the height the shape gave it. A disc, box or line becomes
+    /// an area on the terrain. None leaves spawn points as the shape gives
+    /// them; where there is no ground (`SB_NO_GROUND`) they stay as they
+    /// are. The velocity is not turned to follow the slope.
+    pub snap_to_ground: Option<f32>,
     /// Size in metres over life.
     pub size: OverLife<f32>,
     /// Linear rgba over life. Alpha is used by additive and smoke draws.
@@ -296,6 +303,7 @@ impl Default for EmitterDesc {
             acceleration: Vec3::ZERO,
             ground: None,
             ground_hit: GroundHit::default(),
+            snap_to_ground: None,
             size: OverLife::constant(0.1),
             color: OverLife::constant(Vec4::ONE),
             budget: 64,
@@ -319,6 +327,18 @@ impl EmitterDesc {
             "Acceleration {} is not finite",
             self.acceleration
         );
+        if let Some(offset) = self.snap_to_ground {
+            ensure!(
+                offset.is_finite(),
+                "Spawn offset above the ground is not finite"
+            );
+            if let (Some(clearance), GroundHit::Kill) = (self.ground, self.ground_hit) {
+                ensure!(
+                    offset > clearance,
+                    "With GroundHit::Kill the spawn offset ({offset} m) must be above the ground clearance ({clearance} m), or particles end as they are born"
+                );
+            }
+        }
         if let GroundHit::Settle { friction, fade } = self.ground_hit {
             ensure!(
                 friction.is_finite() && friction >= 0.0,
@@ -436,6 +456,7 @@ mod tests {
             drag: 0.0,
             acceleration: Vec3::ZERO,
             ground_hit: GroundHit::Keep,
+            snap_to_ground: None,
             ground: None,
             size: OverLife::constant(1.0),
             color: OverLife::constant(Vec4::ONE),

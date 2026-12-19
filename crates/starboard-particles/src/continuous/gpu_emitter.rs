@@ -11,6 +11,8 @@ pub const EMIT_GROUND: u32 = 1;
 pub const EMIT_RESET: u32 = 2;
 /// `SB_EMIT_ACCEL`: the emitter has a constant acceleration.
 pub const EMIT_ACCEL: u32 = 4;
+/// `SB_EMIT_SNAP`: spawn points follow `sb_ground`.
+pub const EMIT_SNAP: u32 = 8;
 /// `mode.w`: what a particle does at the ground (`GroundHit`).
 pub const HIT_KEEP: u32 = 0;
 /// See [`HIT_KEEP`].
@@ -60,7 +62,8 @@ pub struct GpuEmitter {
     pub counts: [u32; 4],
     /// Acceleration xyz (world space, m/s²), 0.
     pub accel: [f32; 4],
-    /// Ground friction (1/s), 1 / fade seconds (0: no fade), 0, 0.
+    /// Ground friction (1/s), 1 / fade seconds (0: no fade), spawn offset
+    /// above the ground (`EMIT_SNAP`), 0.
     pub hit: [f32; 4],
 }
 const _: () = assert!(size_of::<GpuEmitter>() as u64 == EMITTER_BYTES);
@@ -155,6 +158,10 @@ impl GpuEmitter {
                     EMIT_GROUND
                 } else {
                     0
+                }) | (if desc.snap_to_ground.is_some() {
+                    EMIT_SNAP
+                } else {
+                    0
                 }) | (if desc.acceleration != glam::Vec3::ZERO {
                     EMIT_ACCEL
                 } else {
@@ -169,10 +176,13 @@ impl GpuEmitter {
                 0.0,
             ],
             hit: match desc.ground_hit {
-                GroundHit::Settle { friction, fade } => {
-                    [friction, fade.map_or(0.0, |f| 1.0 / f), 0.0, 0.0]
-                }
-                _ => [0.0; 4],
+                GroundHit::Settle { friction, fade } => [
+                    friction,
+                    fade.map_or(0.0, |f| 1.0 / f),
+                    desc.snap_to_ground.unwrap_or(0.0),
+                    0.0,
+                ],
+                _ => [0.0, 0.0, desc.snap_to_ground.unwrap_or(0.0), 0.0],
             },
         }
     }

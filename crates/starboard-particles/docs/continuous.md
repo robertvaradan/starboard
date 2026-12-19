@@ -126,6 +126,20 @@ slope slides along the surface with the path's horizontal motion: it cannot
 be told how long it has been there. The fade scales the whole colour, so
 additive, alpha and smoke draws vanish and an opaque draw only darkens.
 
+## Spawning on the ground
+
+`snap_to_ground: Some(offset)` moves each particle's spawn point, after the
+emitter's placement, to the height of `sb_ground` at the point's own x and z
+plus `offset` metres; the height the shape gave it is replaced, so a disc, box
+or line becomes an area laid over the terrain. The wind is sampled at the
+snapped point. The launch velocity is not turned to follow the slope. Where the
+ground hook says there is none (`SB_NO_GROUND`) the point stays as the shape
+gave it. `None` (the default) changes nothing: the states are byte-identical
+to those without the option. With `ground: Some(clearance)` an `offset` below
+the clearance starts a particle under the line it is held above (`Settle`
+and `Keep` lift it at once; `Kill` would end it as it is born, so the
+description is rejected unless `offset > clearance`).
+
 ## Writing your own recipe
 
 The helpers (random streams, shapes, cones, life curves, drag, ground

@@ -10,7 +10,9 @@
 //! exact, so fusing cannot show). `sqrt` (cone spreads) is a correctly
 //! rounded operation on every GPU the tests ran on, but WebGPU only
 //! promises a few ULP.
-use super::gpu_emitter::{EMIT_ACCEL, EMIT_GROUND, EMIT_RESET, GpuEmitter, HIT_KEEP, HIT_KILL};
+use super::gpu_emitter::{
+    EMIT_ACCEL, EMIT_GROUND, EMIT_RESET, EMIT_SNAP, GpuEmitter, HIT_KEEP, HIT_KILL,
+};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 pub use crate::base::reference::NO_GROUND;
@@ -219,6 +221,18 @@ pub fn accel_move(g: Vec3, a: Vec3, t: f32) -> Vec3 {
     g * t + a * 0.5 * t * t
 }
 
+/// `sb_snap_to_ground`.
+pub fn snap_to_ground(p: Vec3, e: &GpuEmitter, world: &World) -> Vec3 {
+    if e.counts[2] & EMIT_SNAP == 0 {
+        return p;
+    }
+    let g = (world.ground)(Vec2::new(p.x, p.z));
+    if g <= NO_GROUND {
+        return p;
+    }
+    Vec3::new(p.x, g + e.hit[2], p.z)
+}
+
 /// `sb_ground_floor`: `NO_GROUND` when there is none.
 pub fn ground_floor(p: Vec3, e: &GpuEmitter, world: &World) -> f32 {
     if e.counts[2] & EMIT_GROUND == 0 {
@@ -319,7 +333,11 @@ pub fn loop_state(e: &GpuEmitter, frame: &Frame, local: u32) -> State {
         return HIDDEN;
     }
     let key = loop_key(e, local, a[2]);
-    let p0 = transform(&frame.transform, spawn_point(e, key), 1.0);
+    let p0 = snap_to_ground(
+        transform(&frame.transform, spawn_point(e, key), 1.0),
+        e,
+        frame.world,
+    );
     let v0 = transform(&frame.transform, spawn_velocity(e, key), 0.0);
     let mut w = Vec3::ZERO;
     if e.life[2] > 0.0 {
@@ -389,7 +407,11 @@ impl SimSlots {
             let key = sim_key(e, serial);
             rate = particle_rate(e, key);
             step = dt * (1.0 - (j as f32 + rng(key, STREAM_TIME)) * e.recip[2]);
-            p = transform(&frame.transform, spawn_point(e, key), 1.0);
+            p = snap_to_ground(
+                transform(&frame.transform, spawn_point(e, key), 1.0),
+                e,
+                frame.world,
+            );
             v = transform(&frame.transform, spawn_velocity(e, key), 0.0);
             g = Vec3::ZERO;
             landed = -1.0;

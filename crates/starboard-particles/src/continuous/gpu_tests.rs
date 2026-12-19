@@ -369,6 +369,7 @@ fn exact_desc(mode: Mode, shape: Shape) -> EmitterDesc {
         drag: 0.0,
         acceleration: Vec3::ZERO,
         ground_hit: GroundHit::Keep,
+        snap_to_ground: None,
         ground: None,
         size: OverLife(vec![(0.0, 0.5), (0.5, 1.0), (1.0, 0.5)]),
         color: OverLife(vec![
@@ -907,6 +908,7 @@ fn still_quad(size: f32, color: Vec4, kind: u32, seed: u32, single: bool) -> Emi
         drag: 0.0,
         acceleration: Vec3::ZERO,
         ground_hit: GroundHit::Keep,
+        snap_to_ground: None,
         ground: None,
         size: OverLife::constant(size),
         color: OverLife::constant(color),
@@ -1335,4 +1337,75 @@ fn particles_land_settle_and_end_on_the_ground_like_the_mirror() {
         "fading ones end sooner ({live:?}) than resting ones"
     );
     assert!(live[3] < live[1], "killed ones end at once ({live:?})");
+}
+
+// ----- Spawning on the ground -----
+
+#[test]
+fn spawn_points_snap_to_the_games_ground_like_the_mirror() {
+    let Some(g) = gpu() else { return };
+    // The ground is 0.5 + 0.25 x; a wind from the game too.
+    let mut rig = field_rig(g, [2.0, 0.0, 0.0, 0.0], [0.5, 0.25, 0.0, 0.0]);
+    let program = rig.program("drift", 128);
+    let world = World {
+        wind: &|_, _| Vec3::new(2.0, 0.0, 0.0),
+        ground: &|xz: Vec2| 0.5 + xz.x * 0.25,
+    };
+    let at = Vec3::new(1.0, 7.0, 1.0);
+    let shapes = [
+        Shape::Disc { radius: 4.0 },
+        Shape::Box {
+            half_extents: Vec3::new(2.0, 3.0, 4.0),
+        },
+        Shape::Line { length: 8.0 },
+    ];
+    let mut looping = Vec::new();
+    let mut simulated = Vec::new();
+    for (n, shape) in shapes.into_iter().enumerate() {
+        let mut l = exact_desc(Mode::Looping, shape);
+        l.drag = 2.0;
+        l.ground = Some(0.25);
+        l.snap_to_ground = Some(0.5);
+        l.ground_hit = GroundHit::Settle {
+            friction: 2.0,
+            fade: Some(0.5),
+        };
+        l.seed += n as u32;
+        let id = rig.add(program, l.clone(), at);
+        looping.push((id, mirror_gpu(&l)));
+        let mut s = l.clone();
+        s.mode = Mode::Simulated;
+        s.budget = 32;
+        s.seed += 100;
+        let id = rig.add(program, s.clone(), at);
+        simulated.push((id, SimMirror::new(s, at, 2 * n as u32 + 1)));
+    }
+    let mut time = 0.0f32;
+    let (mut snapped, mut shown) = (0, 0);
+    for k in 0..24 {
+        time += 0.125;
+        rig.step(time, 0.125);
+        for (n, (id, e)) in looping.iter().enumerate() {
+            let range = rig.emitters.slots(*id).unwrap();
+            let slots = range.end - range.start;
+            let got = rig.states(range);
+            let want = looping_want(e, at, 2 * n as u32, time, &world, slots);
+            compare_states(&got, &want, 8, 8, &format!("looping {n} frame {k}"));
+            for s in got.as_chunks::<24>().0.iter().filter(|s| s[20] > 0.0) {
+                shown += 1;
+                // Born 0.5 above the ground, never under it by the clearance.
+                assert!(s[13] >= 0.5 + s[12] * 0.25 + 0.25 - 1e-4, "{s:?}");
+                snapped += usize::from(s[20] < 0.2 && s[13] < 7.0);
+            }
+        }
+        for (n, (id, mirror)) in simulated.iter_mut().enumerate() {
+            mirror.frame(time, 0.125, &world);
+            check_sim(&mut rig, *id, mirror, 8, &format!("sim {n} frame {k}"));
+        }
+    }
+    assert!(shown > 100, "{shown}");
+    assert!(
+        snapped > 20,
+        "young particles sit on the ground, not at the emitter's 7 m ({snapped})"
+    );
 }

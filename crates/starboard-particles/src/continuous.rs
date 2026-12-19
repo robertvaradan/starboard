@@ -69,11 +69,12 @@
 //!     color_inv: array<f32, 8>,  // the same for colour
 //!     counts: vec4<u32>,         // size keys, colour keys, flags (SB_EMIT_*), 0
 //!     accel: vec4<f32>,          // acceleration xyz (m/s², world space), 0
-//!     hit: vec4<f32>,            // ground friction (1/s), 1 / fade seconds (0: none), 0, 0
+//!     hit: vec4<f32>,            // ground friction (1/s), 1 / fade seconds (0: none), spawn offset above the ground (SB_EMIT_SNAP), 0
 //! };
 //! const SB_EMIT_GROUND: u32 = 1u; // counts.z: keep particles life.w above sb_ground
 //! const SB_EMIT_RESET: u32 = 2u;  // counts.z: simulated slots start empty this frame
 //! const SB_EMIT_ACCEL: u32 = 4u;  // counts.z: accel is not zero
+//! const SB_EMIT_SNAP: u32 = 8u;   // counts.z: spawn points follow sb_ground
 //! const SB_HIT_KEEP: u32 = 0u;    // mode.w: the position is held above the ground, nothing else
 //! const SB_HIT_SETTLE: u32 = 1u;  // mode.w: rest, lose the vertical velocity, skid, fade
 //! const SB_HIT_KILL: u32 = 2u;    // mode.w: end at the ground
@@ -110,6 +111,8 @@
 //! // The constant acceleration: where it moves a particle in t seconds (g: the
 //! // velocity it has gathered; 0 from rest). Not damped by the drag.
 //! fn sb_accel_move(g: vec3<f32>, a: vec3<f32>, t: f32) -> vec3<f32>
+//! // A spawn point moved to sb_ground's height at its xz plus hit.z (when SB_EMIT_SNAP is set).
+//! fn sb_snap_to_ground(p: vec3<f32>, e: SbEmitter) -> vec3<f32>
 //! // The height particles are kept above at p (SB_NO_GROUND: none).
 //! fn sb_ground_floor(p: vec3<f32>, e: SbEmitter) -> f32
 //! // The standard recipe, in pieces a game recipe may call:
@@ -164,8 +167,8 @@ mod text_tests;
 pub use count::{MAX_DUE, Ring, Spawn, SpawnCounter};
 pub use desc::{EmitterDesc, GroundHit, MAX_KEYS, Mode, OverLife, Rate, Shape};
 pub use gpu_emitter::{
-    EMIT_ACCEL, EMIT_GROUND, EMIT_RESET, EMITTER_BYTES, GpuEmitter, HIT_KEEP, HIT_KILL, HIT_SETTLE,
-    WINDOW_OPEN,
+    EMIT_ACCEL, EMIT_GROUND, EMIT_RESET, EMIT_SNAP, EMITTER_BYTES, GpuEmitter, HIT_KEEP, HIT_KILL,
+    HIT_SETTLE, WINDOW_OPEN,
 };
 pub use schedule::Schedule;
 pub use table::{EmitterId, SlotSource};

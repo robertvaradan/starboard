@@ -346,6 +346,7 @@ mod tests {
             drag: 0.0,
             acceleration: Vec3::ZERO,
             ground_hit: GroundHit::Keep,
+            snap_to_ground: None,
             ground: None,
             size: OverLife::constant(1.0),
             color: OverLife::constant(Vec4::ONE),
