@@ -18,12 +18,15 @@ struct SbEmitter {
     axis: vec4<f32>,
     life: vec4<f32>,
     timing: vec4<f32>,
+    recip: vec4<f32>,
     spawn: vec4<u32>,
     mode: vec4<u32>,
     size: vec4<f32>,
     size_at: vec4<f32>,
+    size_inv: vec4<f32>,
     color: array<vec4<f32>, 4>,
     color_at: vec4<f32>,
+    color_inv: vec4<f32>,
     counts: vec4<u32>,
 };
 const SB_EMIT_GROUND: u32 = 1u;
@@ -105,7 +108,9 @@ fn sb_spawn_velocity(e: SbEmitter, key: u32) -> vec3<f32> {
     let u = vec3<f32>(b, sg + n.y * n.y * a, -n.y);
     return (t * (d.x * k) + u * (d.y * k) + n * z) * e.axis.w;
 }
-fn sb_particle_life(e: SbEmitter, key: u32) -> f32 {
+// A particle's aging rate, 1 / its lifetime in seconds: drawn between the slowest and the fastest
+// (divisions are not exact on every GPU, so lives are kept as rates and the maths multiplies).
+fn sb_particle_rate(e: SbEmitter, key: u32) -> f32 {
     return e.life.x + (e.life.y - e.life.x) * sb_rng(key, SB_STREAM_LIFE);
 }
 
@@ -114,22 +119,21 @@ fn sb_particle_life(e: SbEmitter, key: u32) -> f32 {
 // k-th n-th of it, at a random moment.
 fn sb_spawn_time(e: SbEmitter, local: u32, cycle: f32) -> f32 {
     let key = sb_loop_key(e, local, cycle);
-    return (cycle + (f32(local) + sb_rng(key, SB_STREAM_TIME)) / f32(e.spawn.y)) * e.timing.x;
+    return (cycle + (f32(local) + sb_rng(key, SB_STREAM_TIME)) * e.recip.y) * e.timing.x;
 }
-// This slot's (age, life, cycle) at time t. Age is -1 between lives (and outside the emitter's
-// spawn window).
+// This slot's (age, aging rate = 1 / life, cycle) at time t. Age is -1 between lives (and outside
+// the emitter's spawn window).
 fn sb_loop_age(e: SbEmitter, local: u32, t: f32) -> vec3<f32> {
-    let period = e.timing.x;
-    var cycle = floor(t / period - f32(local) / f32(e.spawn.y));
+    var cycle = floor(t * e.recip.x - f32(local) * e.recip.y);
     var start = sb_spawn_time(e, local, cycle);
     if t < start {
         cycle -= 1.0;
         start = sb_spawn_time(e, local, cycle);
     }
-    let life = min(sb_particle_life(e, sb_loop_key(e, local, cycle)), period);
+    let rate = max(sb_particle_rate(e, sb_loop_key(e, local, cycle)), e.recip.x);
     let age = t - start;
-    let live = age >= 0.0 && age < life && start >= e.timing.z && start < e.timing.w;
-    return vec3<f32>(select(-1.0, age, live), life, cycle);
+    let live = age >= 0.0 && age * rate < 1.0 && start >= e.timing.z && start < e.timing.w;
+    return vec3<f32>(select(-1.0, age, live), rate, cycle);
 }
 
 // ----- Keys over a life fraction in 0..1, linear between keys -----
@@ -139,8 +143,7 @@ fn sb_size_over_life(e: SbEmitter, life: f32) -> f32 {
     for (var k = 1u; k < n; k++) {
         let at = e.size_at[k];
         if life <= at {
-            let before = e.size_at[k - 1u];
-            let f = (life - before) / (at - before);
+            let f = (life - e.size_at[k - 1u]) * e.size_inv[k - 1u];
             return e.size[k - 1u] + (e.size[k] - e.size[k - 1u]) * f;
         }
     }
@@ -153,8 +156,7 @@ fn sb_color_over_life(e: SbEmitter, life: f32) -> vec4<f32> {
     for (var k = 1u; k < n; k++) {
         let at = e.color_at[k];
         if life <= at {
-            let before = e.color_at[k - 1u];
-            let f = (life - before) / (at - before);
+            let f = (life - e.color_at[k - 1u]) * e.color_inv[k - 1u];
             return c[k - 1u] + (c[k] - c[k - 1u]) * f;
         }
     }
@@ -181,14 +183,14 @@ fn sb_clear_ground(p: vec3<f32>, e: SbEmitter) -> vec3<f32> {
 }
 
 // ----- The standard recipe -----
-// transform: placement and size (world space), colour over life, params: age, life, fog kind (bits),
-// emitter index.
-fn sb_continuous_write(i: SbInstance, e: SbEmitter, slot: u32, p: vec3<f32>, age: f32, life: f32) {
-    let f = age / life;
+// transform: placement and size (world space), colour over life, params: age, aging rate (1 / life),
+// fog kind (bits), emitter index.
+fn sb_continuous_write(i: SbInstance, e: SbEmitter, slot: u32, p: vec3<f32>, age: f32, rate: f32) {
+    let f = age * rate;
     let s = sb_size_over_life(e, f);
     sb_write(slot, mat4x4<f32>(vec4<f32>(s, 0.0, 0.0, 0.0), vec4<f32>(0.0, s, 0.0, 0.0),
         vec4<f32>(0.0, 0.0, s, 0.0), vec4<f32>(p, 1.0)), sb_color_over_life(e, f),
-        vec4<f32>(age, life, bitcast<f32>(e.mode.y), f32(i.slots.z)));
+        vec4<f32>(age, rate, bitcast<f32>(e.mode.y), f32(i.slots.z)));
 }
 fn sb_loop_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
     let t = i.time.x;
@@ -207,14 +209,14 @@ fn sb_sim_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
     let dt = i.time.w;
     let t = i.time.x;
     var age = 0.0;
-    var life = 0.0;
+    var rate = 0.0;
     var p = vec3<f32>(0.0);
     var v = vec3<f32>(0.0);
     var serial = 0u;
     if (e.counts.z & SB_EMIT_RESET) == 0u {
         let s = sb_particles[slot];
         age = s.params.x;
-        life = s.params.y;
+        rate = s.params.y;
         p = s.transform[3].xyz;
         v = sb_motion[slot].xyz;
         serial = bitcast<u32>(sb_motion[slot].w);
@@ -226,13 +228,13 @@ fn sb_sim_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
         let j = distance + n * ((due - 1u - distance) / n);
         serial = e.mode.z + j;
         let key = sb_sim_key(e, serial);
-        life = sb_particle_life(e, key);
-        step = dt * (1.0 - (f32(j) + sb_rng(key, SB_STREAM_TIME)) / f32(due));
+        rate = sb_particle_rate(e, key);
+        step = dt * (1.0 - (f32(j) + sb_rng(key, SB_STREAM_TIME)) * e.recip.z);
         p = (i.transform * vec4<f32>(sb_spawn_point(e, key), 1.0)).xyz;
         v = (i.transform * vec4<f32>(sb_spawn_velocity(e, key), 0.0)).xyz;
         age = 0.0;
     }
-    if life <= 0.0 { sb_hide(slot); return; }
+    if rate <= 0.0 { sb_hide(slot); return; }
     if step > 0.0 {
         var w = vec3<f32>(0.0);
         if e.life.z > 0.0 { w = sb_wind(p, t - step); }
@@ -241,8 +243,8 @@ fn sb_sim_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
         p = sb_clear_ground(moved, e);
         age += step;
     }
-    if age >= life { sb_hide(slot); return; }
-    sb_continuous_write(i, e, slot, p, age, life);
+    if age * rate >= 1.0 { sb_hide(slot); return; }
+    sb_continuous_write(i, e, slot, p, age, rate);
     sb_motion[slot] = vec4<f32>(v, bitcast<f32>(serial));
 }
 fn sb_continuous_update(i: SbInstance, local: u32, slot: u32) {

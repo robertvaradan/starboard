@@ -128,6 +128,8 @@ mod schedule;
 mod table;
 pub mod wgsl;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_tests;
 #[cfg(test)]
 mod text_tests;
 

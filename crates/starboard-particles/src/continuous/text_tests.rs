@@ -151,7 +151,7 @@ fn guard_the_continuous_text() {
     let text = [cw::EMITTER_BINDING, cw::HELPERS].concat();
     assert_eq!(
         fingerprint(&text),
-        15_549_552_718_971_386_209,
+        7_391_325_296_554_450_323,
         "{}",
         text.len()
     );
@@ -165,10 +165,10 @@ fn the_gpu_struct_is_the_wgsl_struct() {
     let e = GpuEmitter::default();
     let base = &e as *const _ as usize;
     let at = |p: *const u8| p as usize - base;
-    assert_eq!(at(e.size.as_ptr().cast()), 7 * 16);
-    assert_eq!(at(e.color.as_ptr().cast()), 9 * 16);
-    assert_eq!(at(e.color_at.as_ptr().cast()), 13 * 16);
-    assert_eq!(at(e.counts.as_ptr().cast()), 14 * 16);
+    assert_eq!(at(e.size.as_ptr().cast()), 8 * 16);
+    assert_eq!(at(e.color.as_ptr().cast()), 11 * 16);
+    assert_eq!(at(e.color_at.as_ptr().cast()), 15 * 16);
+    assert_eq!(at(e.counts.as_ptr().cast()), 17 * 16);
 }
 
 // ----- The CPU mirror -----
@@ -362,7 +362,10 @@ fn looping_slots_hold_the_rate_and_lifetimes() {
     let slots = d.slots_in_use();
     let period = d.loop_period();
     assert_eq!(period, 3.0);
-    // Steady state: on average rate x mean lifetime particles are alive.
+    // Steady state: the aging rate (not the lifetime) is uniform between 1/max
+    // and 1/min, so the mean lifetime is ln(max/min) / (1/min - 1/max) and on
+    // average rate x that are alive.
+    let mean_life = (3.0f32).ln() / (1.0 - 1.0 / 3.0);
     let (mut total, steps) = (0u32, 400u32);
     for step in 0..steps {
         let t = 10.0 + step as f32 * 0.05;
@@ -371,18 +374,22 @@ fn looping_slots_hold_the_rate_and_lifetimes() {
             .count() as u32;
     }
     let alive = total as f32 / steps as f32;
-    assert!((alive - 20.0 * 2.0).abs() < 2.5, "{alive} alive on average");
+    assert!(
+        (alive - 20.0 * mean_life).abs() < 2.5,
+        "{alive} alive on average"
+    );
     // Each slot is born once per cycle, ages are inside the life, lives inside the range.
     for l in 0..slots {
         let mut births = 0;
         let mut was_alive = false;
         for step in 0..2400u32 {
             let t = 20.0 + step as f32 * 0.005;
-            let [age, life, _] = r::loop_age(&e, l, t);
-            assert!((1.0..=3.0).contains(&life), "life {life}");
+            let [age, rate, _] = r::loop_age(&e, l, t);
+            let life = 1.0 / rate;
+            assert!((0.999..=3.001).contains(&life), "life {life}");
             let alive = age >= 0.0;
             if alive {
-                assert!(age < life);
+                assert!(age < life * 1.000_001);
                 if !was_alive {
                     births += 1;
                 }
@@ -403,8 +410,8 @@ fn a_budget_shorter_than_the_lives_cuts_them_to_the_cycle() {
     assert_eq!(d.loop_period(), 1.0);
     for l in 0..20 {
         for step in 0..500u32 {
-            let [age, life, _] = r::loop_age(&e, l, 30.0 + step as f32 * 0.01);
-            assert!(life <= 1.0);
+            let [age, rate, _] = r::loop_age(&e, l, 30.0 + step as f32 * 0.01);
+            assert!(rate >= 0.999, "life {} is cut to the cycle", 1.0 / rate);
             assert!(age < 1.0);
         }
     }
@@ -568,14 +575,10 @@ fn the_sim_mirror_is_deterministic_and_resets() {
         (Ring::new(40), r::SimSlots::new(40), SpawnCounter::default());
     run(&mut ring, &mut sim, &mut counter, 30, true);
     let first = sim.clone();
-    let live = first
-        .states
-        .iter()
-        .filter(|s| s[20] > 0.0 || s[21] > 0.0)
-        .count();
+    let live = first.states.iter().filter(|s| s[21] > 0.0).count();
     assert!(live > 20, "{live} particles in the air after 3 s");
     for s in first.states.iter().filter(|s| s[21] > 0.0) {
-        assert!(s[20] < s[21], "age below life");
+        assert!(s[20] * s[21] < 1.0, "age below life");
         assert_eq!(s[23], 3.0, "emitter index");
     }
     // Reset, and the same frames again: the same bits (the stale state is not read).

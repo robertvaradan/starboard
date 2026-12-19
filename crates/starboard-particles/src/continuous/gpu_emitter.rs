@@ -4,7 +4,7 @@ use super::desc::{EmitterDesc, Mode, Shape};
 use bytemuck::{Pod, Zeroable};
 
 /// Bytes per emitter (`SbEmitter`).
-pub const EMITTER_BYTES: u64 = 240;
+pub const EMITTER_BYTES: u64 = 288;
 /// `SB_EMIT_GROUND`: keep particles above `sb_ground`.
 pub const EMIT_GROUND: u32 = 1;
 /// `SB_EMIT_RESET`: this frame, every slot of the emitter starts empty.
@@ -24,19 +24,26 @@ pub struct GpuEmitter {
     pub velocity: [f32; 4],
     /// Unit direction of the velocity (0 when still), speed.
     pub axis: [f32; 4],
-    /// Lifetime min, max, drag, ground clearance.
+    /// 1 / longest lifetime, 1 / shortest lifetime (aging rates, 1/s), drag,
+    /// ground clearance.
     pub life: [f32; 4],
     /// Looping cycle period (s), cos(half-angle), spawn window start and end
     /// (the game's clock).
     pub timing: [f32; 4],
+    /// 1 / period, 1 / slots in use, 1 / particles due this frame (0 for
+    /// none), 0: the GPU multiplies where the maths would divide.
+    pub recip: [f32; 4],
     /// Seed, slots in use, ring head, particles due this frame.
     pub spawn: [u32; 4],
     /// Mode (0 looping, 1 simulated), fog kind, particles spawned so far, 0.
     pub mode: [u32; 4],
     pub size: [f32; 4],
     pub size_at: [f32; 4],
+    /// 1 / the distance between neighbouring size keys' fractions.
+    pub size_inv: [f32; 4],
     pub color: [[f32; 4]; 4],
     pub color_at: [f32; 4],
+    pub color_inv: [f32; 4],
     /// Size keys, colour keys, flags (`EMIT_*`), 0.
     pub counts: [u32; 4],
 }
@@ -72,6 +79,17 @@ impl GpuEmitter {
             color[k] = value.to_array();
             color_at[k] = *at;
         }
+        let spans = |at: &[f32; 4], n: usize| {
+            let mut inv = [0.0; 4];
+            for k in 1..n {
+                inv[k - 1] = 1.0 / (at[k] - at[k - 1]);
+            }
+            inv
+        };
+        let period = match desc.mode {
+            Mode::Looping => desc.loop_period(),
+            Mode::Simulated => 0.0,
+        };
         Self {
             shape: [kind, a, b, c],
             velocity: [
@@ -82,19 +100,17 @@ impl GpuEmitter {
             ],
             axis,
             life: [
-                desc.lifetime[0],
-                desc.lifetime[1],
+                1.0 / desc.lifetime[1],
+                1.0 / desc.lifetime[0],
                 desc.drag,
                 desc.ground.unwrap_or(0.0),
             ],
-            timing: [
-                match desc.mode {
-                    Mode::Looping => desc.loop_period(),
-                    Mode::Simulated => 0.0,
-                },
-                desc.spread.cos(),
-                -WINDOW_OPEN,
-                WINDOW_OPEN,
+            timing: [period, desc.spread.cos(), -WINDOW_OPEN, WINDOW_OPEN],
+            recip: [
+                if period > 0.0 { 1.0 / period } else { 0.0 },
+                1.0 / slots as f32,
+                0.0,
+                0.0,
             ],
             spawn: [desc.seed, slots, 0, 0],
             mode: [
@@ -108,8 +124,10 @@ impl GpuEmitter {
             ],
             size,
             size_at,
+            size_inv: spans(&size_at, desc.size.0.len()),
             color,
             color_at,
+            color_inv: spans(&color_at, desc.color.0.len()),
             counts: [
                 desc.size.0.len() as u32,
                 desc.color.0.len() as u32,
@@ -127,6 +145,11 @@ impl GpuEmitter {
     pub fn with_frame(mut self, spawn: Spawn, reset: bool) -> Self {
         self.spawn[2] = spawn.head;
         self.spawn[3] = spawn.due;
+        self.recip[2] = if spawn.due > 0 {
+            1.0 / spawn.due as f32
+        } else {
+            0.0
+        };
         self.mode[2] = spawn.spawned;
         if reset {
             self.counts[2] |= EMIT_RESET;

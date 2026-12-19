@@ -127,8 +127,8 @@ pub fn spawn_velocity(e: &GpuEmitter, key: u32) -> Vec3 {
     (t * (d.x * k) + u * (d.y * k) + n * z) * e.axis[3]
 }
 
-/// `sb_particle_life`.
-pub fn particle_life(e: &GpuEmitter, key: u32) -> f32 {
+/// `sb_particle_rate`: 1 / the particle's lifetime.
+pub fn particle_rate(e: &GpuEmitter, key: u32) -> f32 {
     e.life[0] + (e.life[1] - e.life[0]) * rng(key, STREAM_LIFE)
 }
 
@@ -137,22 +137,21 @@ pub fn particle_life(e: &GpuEmitter, key: u32) -> f32 {
 /// `sb_spawn_time`.
 pub fn spawn_time(e: &GpuEmitter, local: u32, cycle: f32) -> f32 {
     let key = loop_key(e, local, cycle);
-    (cycle + (local as f32 + rng(key, STREAM_TIME)) / e.spawn[1] as f32) * e.timing[0]
+    (cycle + (local as f32 + rng(key, STREAM_TIME)) * e.recip[1]) * e.timing[0]
 }
 
-/// `sb_loop_age`: (age, life, cycle); age -1 between lives.
+/// `sb_loop_age`: (age, aging rate = 1 / life, cycle); age -1 between lives.
 pub fn loop_age(e: &GpuEmitter, local: u32, t: f32) -> [f32; 3] {
-    let period = e.timing[0];
-    let mut cycle = (t / period - local as f32 / e.spawn[1] as f32).floor();
+    let mut cycle = (t * e.recip[0] - local as f32 * e.recip[1]).floor();
     let mut start = spawn_time(e, local, cycle);
     if t < start {
         cycle -= 1.0;
         start = spawn_time(e, local, cycle);
     }
-    let life = particle_life(e, loop_key(e, local, cycle)).min(period);
+    let rate = particle_rate(e, loop_key(e, local, cycle)).max(e.recip[0]);
     let age = t - start;
-    let live = age >= 0.0 && age < life && start >= e.timing[2] && start < e.timing[3];
-    [if live { age } else { -1.0 }, life, cycle]
+    let live = age >= 0.0 && age * rate < 1.0 && start >= e.timing[2] && start < e.timing[3];
+    [if live { age } else { -1.0 }, rate, cycle]
 }
 
 // ----- Keys over life -----
@@ -166,8 +165,7 @@ pub fn size_over_life(e: &GpuEmitter, life: f32) -> f32 {
     for k in 1..n {
         let at = e.size_at[k];
         if life <= at {
-            let before = e.size_at[k - 1];
-            let f = (life - before) / (at - before);
+            let f = (life - e.size_at[k - 1]) * e.size_inv[k - 1];
             return e.size[k - 1] + (e.size[k] - e.size[k - 1]) * f;
         }
     }
@@ -184,8 +182,7 @@ pub fn color_over_life(e: &GpuEmitter, life: f32) -> Vec4 {
     for k in 1..n {
         let at = e.color_at[k];
         if life <= at {
-            let before = e.color_at[k - 1];
-            let f = (life - before) / (at - before);
+            let f = (life - e.color_at[k - 1]) * e.color_inv[k - 1];
             return c[k - 1] + (c[k] - c[k - 1]) * f;
         }
     }
@@ -237,8 +234,8 @@ pub const HIDDEN: State = [
 ];
 
 /// `sb_continuous_write`.
-pub fn write(e: &GpuEmitter, emitter_index: u32, p: Vec3, age: f32, life: f32) -> State {
-    let f = age / life;
+pub fn write(e: &GpuEmitter, emitter_index: u32, p: Vec3, age: f32, rate: f32) -> State {
+    let f = age * rate;
     let s = size_over_life(e, f);
     let c = color_over_life(e, f);
     [
@@ -263,7 +260,7 @@ pub fn write(e: &GpuEmitter, emitter_index: u32, p: Vec3, age: f32, life: f32) -
         c.z,
         c.w,
         age,
-        life,
+        rate,
         f32::from_bits(e.mode[1]),
         emitter_index as f32,
     ]
@@ -328,13 +325,13 @@ impl SimSlots {
         let slot = local as usize;
         let n = frame.slots;
         let (dt, t) = (frame.dt, frame.time);
-        let (mut age, mut life) = (0.0f32, 0.0f32);
+        let (mut age, mut rate) = (0.0f32, 0.0f32);
         let (mut p, mut v) = (Vec3::ZERO, Vec3::ZERO);
         let mut serial = 0u32;
         if e.counts[2] & EMIT_RESET == 0 {
             let s = &self.states[slot];
             age = s[20];
-            life = s[21];
+            rate = s[21];
             p = Vec3::new(s[12], s[13], s[14]);
             let m = self.motion[slot];
             v = Vec3::new(m[0], m[1], m[2]);
@@ -347,13 +344,13 @@ impl SimSlots {
             let j = distance + n * ((due - 1 - distance) / n);
             serial = e.mode[2].wrapping_add(j);
             let key = sim_key(e, serial);
-            life = particle_life(e, key);
-            step = dt * (1.0 - (j as f32 + rng(key, STREAM_TIME)) / due as f32);
+            rate = particle_rate(e, key);
+            step = dt * (1.0 - (j as f32 + rng(key, STREAM_TIME)) * e.recip[2]);
             p = transform(&frame.transform, spawn_point(e, key), 1.0);
             v = transform(&frame.transform, spawn_velocity(e, key), 0.0);
             age = 0.0;
         }
-        if life <= 0.0 {
+        if rate <= 0.0 {
             self.states[slot] = HIDDEN;
             return;
         }
@@ -367,11 +364,11 @@ impl SimSlots {
             p = clear_ground(moved, e, frame.world);
             age += step;
         }
-        if age >= life {
+        if age * rate >= 1.0 {
             self.states[slot] = HIDDEN;
             return;
         }
-        self.states[slot] = write(e, frame.emitter_index, p, age, life);
+        self.states[slot] = write(e, frame.emitter_index, p, age, rate);
         self.motion[slot] = [v.x, v.y, v.z, f32::from_bits(serial)];
     }
 }
