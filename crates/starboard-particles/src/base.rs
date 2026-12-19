@@ -76,11 +76,13 @@
 //! particle's view depth, the scene's and the distance
 //! ([`reference::soft_fade`] mirrors it), with the core's depth helpers, so
 //! both depth conventions work; with MSAA it reads sample 0 of the scene
-//! depth. Soft smoke reads the view's stored depth in [`SmokeResolve`] and
-//! works as is. Soft additive and alpha draws need a sampleable scene depth
-//! from the host ([`Particles::set_scene_depth`]), because the core does not
-//! give features one inside the scene pass. A draw that does not opt in is
-//! unchanged, byte for byte.
+//! depth. No host work is needed: soft smoke reads the view's stored depth in
+//! [`SmokeResolve`] (the view needs `store_depth`), and soft additive and
+//! alpha draws read the depth the core hands pass B (`prepare` asks for it
+//! on frames with such draws; they must be in `Stage::Refract` or
+//! `Stage::Transparent`, which `add_draw` checks, and cost nothing when
+//! there are none). [`Particles::set_scene_depth`] remains as an override. A
+//! draw that does not opt in is unchanged, byte for byte.
 mod alloc;
 mod gpu;
 mod layout;
@@ -222,9 +224,10 @@ pub struct DrawRecipe {
 ///
 /// The scene depth is bound at group 1 binding 3 of a soft draw. Smoke gets
 /// it from the view's stored depth (needs `store_depth`, as smoke does
-/// anyway). Additive and alpha draws need a sampleable depth the host gives
-/// with [`Particles::set_scene_depth`]: the core does not hand features one
-/// inside the scene pass yet.
+/// anyway). Additive and alpha draws in `Stage::Refract` or
+/// `Stage::Transparent` get the depth the core copies for pass B, which
+/// [`Particles`] asks for in `prepare` on frames with such draws; the host
+/// can override it with [`Particles::set_scene_depth`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Soft {
     /// Metres over which the particle fades in from the surface it meets:

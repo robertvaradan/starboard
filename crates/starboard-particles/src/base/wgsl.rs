@@ -343,15 +343,21 @@ pub fn compose_draw_for(
     Ok(out)
 }
 
+/// The WGSL type of the scene depth for a view of `samples` samples: the one
+/// the core's `ViewCtx::scene_depth_wgsl_type` names (`prepare` checks).
+pub fn soft_depth_type(samples: u32) -> &'static str {
+    if samples > 1 {
+        "texture_depth_multisampled_2d"
+    } else {
+        "texture_depth_2d"
+    }
+}
+
 /// What a soft draw gets (see [`super::Soft`]): the scene depth texture at
 /// group 1 binding 3 and `sb_soft`. The core's `sb_linear_depth` and
 /// `sb_depth_is_far` come from the prelude's `Camera` module.
 pub fn soft_helpers(fade: f32, multisampled: bool) -> String {
-    let texture = if multisampled {
-        "texture_depth_multisampled_2d"
-    } else {
-        "texture_depth_2d"
-    };
+    let texture = soft_depth_type(if multisampled { 2 } else { 1 });
     let mut out = String::new();
     let _ = writeln!(out, "@group(1) @binding(3) var sb_scene_depth: {texture};");
     let _ = writeln!(out, "const SB_SOFT_FADE: f32 = {fade:?};");

@@ -1030,9 +1030,25 @@ fn flat_depth(g: &Gpu, samples: u32, metres: f32, reverse_z: bool) -> wgpu::Text
     view
 }
 
+/// Where a soft additive or alpha draw gets its scene depth.
+#[derive(Clone, Copy, PartialEq)]
+enum DepthFrom {
+    /// The view's own, handed to the draw in pass B.
+    View,
+    /// A texture the host bound with `set_scene_depth`.
+    Host,
+}
+
 /// Renders the soft scene and returns the picture. Smoke reads the view's
-/// stored depth in its post step; other blends get a depth bound by hand.
-fn soft_picture(g: Gpu, samples: u32, reverse_z: bool, blend: Blend, edge: Edge) -> Vec<[f32; 4]> {
+/// stored depth in its post step; other blends read `from`.
+fn soft_picture(
+    g: Gpu,
+    samples: u32,
+    reverse_z: bool,
+    from: DepthFrom,
+    blend: Blend,
+    edge: Edge,
+) -> Vec<[f32; 4]> {
     let settings = ViewSettings {
         samples,
         depth: if reverse_z {
@@ -1077,7 +1093,7 @@ fn soft_picture(g: Gpu, samples: u32, reverse_z: bool, blend: Blend, edge: Edge)
     if blend == Blend::Smoke {
         let step = rig.p().smoke_resolve();
         rig.renderer.set_post(rig.view, vec![Box::new(step)]);
-    } else if matches!(edge, Edge::Soft(_)) {
+    } else if from == DepthFrom::Host && matches!(edge, Edge::Soft(_)) {
         let depth = flat_depth(&rig.g, samples, 4.0, reverse_z);
         rig.p().set_scene_depth(&depth);
     }
@@ -1167,21 +1183,32 @@ fn check_hard_edge(picture: &[[f32; 4]], label: &str) {
 }
 
 #[test]
-fn soft_additive_and_alpha_fade_against_a_bound_scene_depth() {
-    for (blend, label) in [(Blend::Additive, "additive"), (Blend::Alpha, "alpha")] {
-        for samples in [1, 4] {
-            let Some(g) = gpu() else { return };
-            let label = format!("{label} x{samples}");
-            check_soft_ramp(
-                &soft_picture(g, samples, false, blend, Edge::Soft(1.0)),
-                1.0,
-                &label,
-            );
-            let Some(g) = gpu() else { return };
-            check_hard_edge(
-                &soft_picture(g, samples, false, blend, Edge::Hard),
-                &format!("{label} hard"),
-            );
+fn soft_additive_and_alpha_fade_against_the_views_scene_depth() {
+    // No host work: the view hands pass B the depth pass A wrote; or a
+    // depth the host bound by hand overrides it.
+    for from in [DepthFrom::View, DepthFrom::Host] {
+        for (blend, label) in [(Blend::Additive, "additive"), (Blend::Alpha, "alpha")] {
+            for samples in [1, 4] {
+                let Some(g) = gpu() else { return };
+                let label = format!(
+                    "{label} x{samples} {}",
+                    if from == DepthFrom::View {
+                        "view"
+                    } else {
+                        "host"
+                    }
+                );
+                check_soft_ramp(
+                    &soft_picture(g, samples, false, from, blend, Edge::Soft(1.0)),
+                    1.0,
+                    &label,
+                );
+                let Some(g) = gpu() else { return };
+                check_hard_edge(
+                    &soft_picture(g, samples, false, from, blend, Edge::Hard),
+                    &format!("{label} hard"),
+                );
+            }
         }
     }
 }
@@ -1192,20 +1219,27 @@ fn soft_smoke_fades_against_the_views_stored_depth() {
         let Some(g) = gpu() else { return };
         let label = format!("smoke x{samples}");
         check_soft_ramp(
-            &soft_picture(g, samples, false, Blend::Smoke, Edge::Soft(1.0)),
+            &soft_picture(
+                g,
+                samples,
+                false,
+                DepthFrom::View,
+                Blend::Smoke,
+                Edge::Soft(1.0),
+            ),
             1.0,
             &label,
         );
         let Some(g) = gpu() else { return };
         check_hard_edge(
-            &soft_picture(g, samples, false, Blend::Smoke, Edge::Hard),
+            &soft_picture(g, samples, false, DepthFrom::View, Blend::Smoke, Edge::Hard),
             &format!("{label} hard"),
         );
     }
 }
 
 #[test]
-fn a_soft_draw_without_a_scene_depth_is_an_error_not_a_silent_skip() {
+fn a_soft_draw_outside_pass_b_is_refused_when_it_is_added() {
     let Some(g) = gpu() else { return };
     let mut rig = Rig::new(g, view_settings(true), Hooks::default(), Config::new(8));
     let mut layout = Layout::default();
@@ -1220,39 +1254,41 @@ fn a_soft_draw_without_a_scene_depth_is_an_error_not_a_silent_skip() {
             )],
         )
         .unwrap();
-    let mesh = quad_mesh(&rig.g.device);
-    let mut draw = soft_draw(Blend::Additive, Edge::Soft(1.0));
-    draw.range = 0..1;
-    rig.p().add_draw(program, draw, mesh).unwrap();
-    rig.queue(program, &[SbInstance::placed(Mat4::IDENTITY, 0, 1)])
-        .unwrap();
-    let error = rig
-        .renderer
-        .render(
-            &FrameInput {
-                time: 0.0,
-                frame: 1,
-            },
-            &[ViewFrame {
-                view: rig.view,
-                camera: rig.camera,
-                clear: wgpu::Color::BLACK,
-            }],
-            &mut rig.g.egui,
-        )
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("set_scene_depth"),
-        "{error:#}"
-    );
+    for stage in [Stage::Background, Stage::Opaque, Stage::Sky] {
+        let mut draw = soft_draw(Blend::Additive, Edge::Soft(1.0));
+        draw.range = 0..1;
+        draw.stage = stage;
+        let mesh = quad_mesh(&rig.g.device);
+        let error = rig.p().add_draw(program, draw, mesh).unwrap_err();
+        assert!(error.to_string().contains("Transparent"), "{error:#}");
+    }
+    // Refract and Transparent are fine, and smoke is drawn in the post chain
+    // whatever its stage says.
+    for (blend, stage) in [
+        (Blend::Additive, Stage::Refract),
+        (Blend::Alpha, Stage::Transparent),
+        (Blend::Smoke, Stage::Opaque),
+    ] {
+        let mut draw = soft_draw(blend, Edge::Soft(1.0));
+        draw.range = 0..1;
+        draw.stage = stage;
+        let mesh = quad_mesh(&rig.g.device);
+        rig.p().add_draw(program, draw, mesh).unwrap();
+    }
 }
 
 #[test]
 fn soft_particles_work_with_a_reverse_z_view() {
-    for (blend, samples) in [(Blend::Smoke, 1), (Blend::Smoke, 4), (Blend::Additive, 1)] {
+    for (blend, samples, from) in [
+        (Blend::Smoke, 1, DepthFrom::View),
+        (Blend::Smoke, 4, DepthFrom::View),
+        (Blend::Additive, 1, DepthFrom::View),
+        (Blend::Alpha, 4, DepthFrom::View),
+        (Blend::Additive, 1, DepthFrom::Host),
+    ] {
         let Some(g) = gpu() else { return };
         check_soft_ramp(
-            &soft_picture(g, samples, true, blend, Edge::Soft(1.0)),
+            &soft_picture(g, samples, true, from, blend, Edge::Soft(1.0)),
             1.0,
             &format!("{blend:?} x{samples} reverse-z"),
         );

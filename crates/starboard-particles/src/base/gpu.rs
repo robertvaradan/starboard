@@ -150,6 +150,22 @@ impl Draw {
 /// Group 1 binding of a soft draw's scene depth texture.
 const SOFT_DEPTH_BINDING: u32 = 3;
 
+/// The layout entry of a soft draw's scene depth: what the core's
+/// `ViewCtx::scene_depth_layout_entry` gives (checked against it in
+/// `prepare`; at setup there is no `ViewCtx` to ask).
+fn soft_depth_layout_entry(samples: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: SOFT_DEPTH_BINDING,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: samples > 1,
+        },
+        count: None,
+    }
+}
+
 /// Instances of one program queued for one dispatch.
 #[derive(Clone, Copy, Debug)]
 struct Batch {
@@ -169,6 +185,11 @@ pub(crate) struct Shared {
     /// Group 0 as the view last gave it (`prepare`), for the smoke step,
     /// which is not handed the view's frame.
     pub(crate) frame_group: Option<wgpu::BindGroup>,
+    /// The host bound a scene depth by hand ([`Particles::set_scene_depth`]):
+    /// the core's is then not asked for.
+    hand_bound: bool,
+    /// The frame whose core scene depth the soft draws are bound to.
+    depth_frame: Option<u64>,
 }
 impl Shared {
     pub(crate) fn has_smoke(&self) -> bool {
@@ -197,12 +218,26 @@ impl Shared {
         }
     }
 
-    /// The name of a soft draw (not smoke) that has no scene depth yet.
-    fn unbound_soft(&self) -> Option<&str> {
-        self.draws
-            .iter()
-            .find(|d| d.is_soft() && d.recipe.blend != Blend::Smoke && d.group.is_none())
-            .map(|d| d.recipe.name.as_str())
+    /// Whether some soft draw (not smoke) needs the core's scene depth.
+    fn wants_core_depth(&self) -> bool {
+        !self.hand_bound
+            && self
+                .draws
+                .iter()
+                .any(|d| d.is_soft() && d.recipe.blend != Blend::Smoke)
+    }
+
+    /// Drops what the soft draws were bound to (the view's targets were
+    /// remade): the core's depth is bound again in the next pass B, a hand-bound
+    /// one by the host.
+    fn forget_depth(&mut self) {
+        self.hand_bound = false;
+        self.depth_frame = None;
+        for draw in &mut self.draws {
+            if draw.is_soft() && draw.recipe.blend != Blend::Smoke {
+                draw.group = None;
+            }
+        }
     }
 
     /// Draws every non-smoke draw of `stage`, or (`None`) every smoke draw.
@@ -569,16 +604,18 @@ impl Particles {
         Ok(())
     }
 
-    /// Gives the soft [`Blend::Additive`] and [`Blend::Alpha`] draws the
-    /// scene depth they read (see [`super::Soft`]): a sampleable texture of
-    /// the view's depth format, size and sample count, which must not be an
-    /// attachment of the pass the draws run in. Call it again when the view
-    /// is resized (a resize drops the binding). Smoke draws read the view's
-    /// stored depth in [`SmokeResolve`] and need nothing.
+    /// Overrides the scene depth the soft [`Blend::Additive`] and
+    /// [`Blend::Alpha`] draws read (see [`super::Soft`]). Not needed: the
+    /// view's frame hands the draws the depth pass A wrote
+    /// (`DrawCtx::scene_depth`). Give a sampleable texture of the view's depth
+    /// format, size and sample count (multisampled when the view is), which
+    /// must not be an attachment of the pass the draws run in. A resize of
+    /// the view drops the override and the view's own depth takes over again.
+    /// Smoke draws read the view's stored depth in [`SmokeResolve`].
     pub fn set_scene_depth(&mut self, depth: &wgpu::TextureView) {
-        self.shared
-            .borrow_mut()
-            .bind_depth(&self.device, depth, false);
+        let mut shared = self.shared.borrow_mut();
+        shared.hand_bound = true;
+        shared.bind_depth(&self.device, depth, false);
     }
 
     fn make_draw(
@@ -597,6 +634,16 @@ impl Particles {
             draw.vertex_layouts.len()
         );
         let soft = draw.soft.is_some();
+        ensure!(
+            !soft
+                || draw.blend == Blend::Smoke
+                || matches!(draw.stage, Stage::Refract | Stage::Transparent),
+            "Soft draw `{}` is at {:?}: additive and alpha draws can only be soft in \
+             Stage::Refract or Stage::Transparent, where the view has the scene depth \
+             (smoke is drawn in the post chain whatever its stage)",
+            draw.name,
+            draw.stage
+        );
         let source = wgsl::compose_draw_for(
             if soft {
                 &self.prelude.camera_wgsl
@@ -619,16 +666,7 @@ impl Particles {
         ];
         entries.extend(options.bindings.iter().map(|b| layout_entry(b, stages)));
         if soft {
-            entries.push(wgpu::BindGroupLayoutEntry {
-                binding: SOFT_DEPTH_BINDING,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: self.key.samples > 1,
-                },
-                count: None,
-            });
+            entries.push(soft_depth_layout_entry(self.key.samples));
         }
         let group_layout = self
             .device
@@ -942,7 +980,9 @@ impl Particles {
                 remade.push(draw);
             }
         }
-        self.shared.borrow_mut().draws = remade;
+        let mut shared = self.shared.borrow_mut();
+        shared.draws = remade;
+        shared.forget_depth();
         Ok(())
     }
 }
@@ -954,11 +994,21 @@ impl RenderFeature for Particles {
         {
             let mut shared = self.shared.borrow_mut();
             shared.frame_group = Some(ctx.view.frame_group.clone());
-            if let Some(name) = shared.unbound_soft() {
-                bail!(
-                    "Soft draw `{name}` has no scene depth: call Particles::set_scene_depth \
-                     with a sampleable depth of the view's size (again after a resize)"
+            if shared.wants_core_depth() {
+                // The same texture type the core uses for its scene depth.
+                ensure!(
+                    ctx.view.scene_depth_wgsl_type() == wgsl::soft_depth_type(self.key.samples)
+                        && ctx
+                            .view
+                            .scene_depth_layout_entry(
+                                SOFT_DEPTH_BINDING,
+                                wgpu::ShaderStages::FRAGMENT
+                            )
+                            .ty
+                            == soft_depth_layout_entry(self.key.samples).ty,
+                    "The core's scene depth is not the one the soft draws were made for"
                 );
+                ctx.request_scene_depth();
             }
         }
         let camera = ctx.view.camera;
@@ -974,21 +1024,26 @@ impl RenderFeature for Particles {
     }
 
     /// Group 0 is already set by the view's frame.
-    fn draw(&self, stage: Stage, pass: &mut wgpu::RenderPass<'_>, _ctx: &DrawCtx<'_>) {
+    fn draw(&self, stage: Stage, pass: &mut wgpu::RenderPass<'_>, ctx: &DrawCtx<'_>) {
+        if let Some(depth) = ctx.scene_depth {
+            let mut shared = self.shared.borrow_mut();
+            // Once a frame: pass B's stages share the one copy.
+            if !shared.hand_bound && shared.depth_frame != Some(ctx.view.input.frame) {
+                shared.depth_frame = Some(ctx.view.input.frame);
+                shared.bind_depth(ctx.view.device, depth, false);
+            }
+        }
         self.shared.borrow().draw(Some(stage), pass, None);
     }
 
     fn resize(&mut self, ctx: &ViewCtx<'_>) -> Result<()> {
         self.retarget(ctx.pipeline_key())?;
-        // The view's targets were remade at another size: a depth bound for
-        // the old one is stale (smoke rebinds its own every frame).
+        // The view's targets were remade: a depth bound for the old ones is
+        // stale (smoke rebinds its own every frame).
         if self.size.is_some_and(|size| size != ctx.size) {
-            for draw in &mut self.shared.borrow_mut().draws {
-                if draw.is_soft() && draw.recipe.blend != Blend::Smoke {
-                    draw.group = None;
-                }
-            }
+            self.shared.borrow_mut().forget_depth();
         }
+        self.shared.borrow_mut().depth_frame = None;
         self.size = Some(ctx.size);
         Ok(())
     }
