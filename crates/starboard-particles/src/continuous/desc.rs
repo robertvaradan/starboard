@@ -158,6 +158,43 @@ fn keys_antiderivative(keys: &[(f32, f32)], t: f64) -> f64 {
     area + f64::from(last.1) * (t - f64::from(last.0))
 }
 
+/// What a particle does on reaching the ground (an emitter with
+/// `ground: Some(clearance)`; the ground is `sb_ground` plus the
+/// clearance). In every case the particle is never below it.
+///
+/// **Simulated** emitters follow the options exactly, step by step.
+/// **Looping** emitters keep no memory of a landing, so they cannot skid
+/// or fade: `Keep` and `Settle` both hold the particle on the ground
+/// at its place on the closed-form path (it slides along the surface with
+/// the path's horizontal motion), and `Kill` hides the particle
+/// while its path is at or below the ground, so it ends when it first
+/// reaches the ground (and would show again were the ground to fall away
+/// under it later).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GroundHit {
+    /// Nothing else: the position is held above the ground and the
+    /// velocity is left alone, so a falling particle keeps trying to fall
+    /// (the first release's behaviour).
+    Keep,
+    /// The vertical velocity is zeroed, the horizontal velocity skids to a
+    /// stop (each step it keeps `max(0, 1 - friction × dt)` of itself, for
+    /// as long as the particle presses on the ground), and, when `fade`
+    /// is set, the colour fades to nothing over that many seconds from the
+    /// landing and the particle then ends.
+    Settle { friction: f32, fade: Option<f32> },
+    /// The particle ends at landing.
+    Kill,
+}
+impl Default for GroundHit {
+    /// Settle with a friction of 3 per second and no fade.
+    fn default() -> Self {
+        Self::Settle {
+            friction: 3.0,
+            fade: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Looping,
@@ -219,9 +256,17 @@ pub struct EmitterDesc {
     /// How fast particles take on the wind's velocity (`sb_wind`), per
     /// second; 0 ignores the wind.
     pub drag: f32,
+    /// Constant acceleration of every particle (gravity, a steady lift),
+    /// m/s², in world space whatever the emitter's orientation. Zero by
+    /// default. It is added on top of the drag: drag relaxes the launch
+    /// velocity towards the wind, the acceleration is not damped by it.
+    pub acceleration: Vec3,
     /// Keep particles at least this high above `sb_ground`, metres; None
     /// ignores the ground.
     pub ground: Option<f32>,
+    /// What a particle does on reaching the ground; unused without
+    /// `ground`.
+    pub ground_hit: GroundHit,
     /// Size in metres over life.
     pub size: OverLife<f32>,
     /// Linear rgba over life. Alpha is used by additive and smoke draws.
@@ -236,6 +281,30 @@ pub struct EmitterDesc {
     pub seed: u32,
 }
 
+impl Default for EmitterDesc {
+    /// A looping point of white 10 cm specks, 10 a second living one to two
+    /// seconds, standing still: a base to build on with `..Default::default()`.
+    fn default() -> Self {
+        Self {
+            mode: Mode::Looping,
+            shape: Shape::Point,
+            rate: Rate::Constant(10.0),
+            lifetime: [1.0, 2.0],
+            velocity: Vec3::ZERO,
+            spread: 0.0,
+            drag: 0.0,
+            acceleration: Vec3::ZERO,
+            ground: None,
+            ground_hit: GroundHit::default(),
+            size: OverLife::constant(0.1),
+            color: OverLife::constant(Vec4::ONE),
+            budget: 64,
+            kind: SB_PARTICLE,
+            seed: 0,
+        }
+    }
+}
+
 impl EmitterDesc {
     /// Checks everything the GPU side relies on.
     pub fn validate(&self) -> Result<()> {
@@ -245,6 +314,23 @@ impl EmitterDesc {
             "Lifetime range {min}..{max} s (needs 0 < min <= max)"
         );
         ensure!(self.velocity.is_finite(), "Velocity is not finite");
+        ensure!(
+            self.acceleration.is_finite(),
+            "Acceleration {} is not finite",
+            self.acceleration
+        );
+        if let GroundHit::Settle { friction, fade } = self.ground_hit {
+            ensure!(
+                friction.is_finite() && friction >= 0.0,
+                "Ground friction of {friction} (must be finite and not negative)"
+            );
+            if let Some(fade) = fade {
+                ensure!(
+                    fade.is_finite() && fade > 0.0,
+                    "Ground fade of {fade} s (must be finite and above 0)"
+                );
+            }
+        }
         ensure!(
             self.spread.is_finite() && (0.0..=std::f32::consts::PI).contains(&self.spread),
             "Spread of {} rad (must be within 0..=pi)",
@@ -348,6 +434,8 @@ mod tests {
             velocity: Vec3::Y,
             spread: 0.0,
             drag: 0.0,
+            acceleration: Vec3::ZERO,
+            ground_hit: GroundHit::Keep,
             ground: None,
             size: OverLife::constant(1.0),
             color: OverLife::constant(Vec4::ONE),
@@ -516,5 +604,44 @@ mod tests {
         assert_eq!(d.slots_in_use(), 5, "simulated takes its whole budget");
         d.rate = Rate::Constant(0.0);
         assert_eq!(d.slots_in_use(), 5);
+    }
+
+    #[test]
+    fn acceleration_and_ground_hits_are_checked() {
+        let mut d = desc();
+        assert!(d.validate().is_ok());
+        d.acceleration = Vec3::new(0.0, -9.8, 0.0);
+        assert!(d.validate().is_ok());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            d.acceleration = Vec3::new(0.0, bad, 0.0);
+            assert!(d.validate().is_err(), "{bad}");
+        }
+        d.acceleration = Vec3::ZERO;
+        for (friction, fade) in [
+            (-1.0, None),
+            (f32::NAN, None),
+            (1.0, Some(0.0)),
+            (1.0, Some(f32::NAN)),
+            (1.0, Some(-2.0)),
+        ] {
+            d.ground_hit = GroundHit::Settle { friction, fade };
+            assert!(d.validate().is_err(), "{friction} {fade:?}");
+        }
+        d.ground_hit = GroundHit::Settle {
+            friction: 0.0,
+            fade: Some(0.1),
+        };
+        assert!(d.validate().is_ok(), "no friction is a slide");
+        d.ground_hit = GroundHit::Kill;
+        assert!(d.validate().is_ok());
+        assert_eq!(
+            EmitterDesc::default().ground_hit,
+            GroundHit::Settle {
+                friction: 3.0,
+                fade: None
+            },
+            "new descriptions settle"
+        );
+        assert!(EmitterDesc::default().validate().is_ok());
     }
 }

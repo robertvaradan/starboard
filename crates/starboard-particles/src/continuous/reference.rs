@@ -10,7 +10,7 @@
 //! exact, so fusing cannot show). `sqrt` (cone spreads) is a correctly
 //! rounded operation on every GPU the tests ran on, but WebGPU only
 //! promises a few ULP.
-use super::gpu_emitter::{EMIT_GROUND, EMIT_RESET, GpuEmitter};
+use super::gpu_emitter::{EMIT_ACCEL, EMIT_GROUND, EMIT_RESET, GpuEmitter, HIT_KEEP, HIT_KILL};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 pub use crate::base::reference::NO_GROUND;
@@ -214,6 +214,23 @@ pub fn clear_ground(p: Vec3, e: &GpuEmitter, world: &World) -> Vec3 {
     Vec3::new(p.x, p.y.max(g + e.life[3]), p.z)
 }
 
+/// `sb_accel_move`.
+pub fn accel_move(g: Vec3, a: Vec3, t: f32) -> Vec3 {
+    g * t + a * 0.5 * t * t
+}
+
+/// `sb_ground_floor`: `NO_GROUND` when there is none.
+pub fn ground_floor(p: Vec3, e: &GpuEmitter, world: &World) -> f32 {
+    if e.counts[2] & EMIT_GROUND == 0 {
+        return NO_GROUND;
+    }
+    let g = (world.ground)(Vec2::new(p.x, p.z));
+    if g <= NO_GROUND {
+        return NO_GROUND;
+    }
+    g + e.life[3]
+}
+
 /// A matrix times a point or direction, summed in a fixed order
 /// (`((c0 x + c1 y) + c2 z) + c3 w`).
 pub fn transform(m: &Mat4, v: Vec3, w: f32) -> Vec3 {
@@ -235,9 +252,24 @@ pub const HIDDEN: State = [
 
 /// `sb_continuous_write`.
 pub fn write(e: &GpuEmitter, emitter_index: u32, p: Vec3, age: f32, rate: f32) -> State {
+    write_faded(e, emitter_index, p, age, rate, 1.0)
+}
+
+/// `sb_continuous_write_faded`.
+pub fn write_faded(
+    e: &GpuEmitter,
+    emitter_index: u32,
+    p: Vec3,
+    age: f32,
+    rate: f32,
+    fade: f32,
+) -> State {
     let f = age * rate;
     let s = size_over_life(e, f);
-    let c = color_over_life(e, f);
+    let mut c = color_over_life(e, f);
+    if fade < 1.0 {
+        c *= fade;
+    }
     [
         s,
         0.0,
@@ -293,23 +325,31 @@ pub fn loop_state(e: &GpuEmitter, frame: &Frame, local: u32) -> State {
     if e.life[2] > 0.0 {
         w = (frame.world.wind)(p0, t - a[0]);
     }
-    let p = clear_ground(drag_move(p0, v0, w, e.life[2], a[0]), e, frame.world);
+    let mut moved = drag_move(p0, v0, w, e.life[2], a[0]);
+    if e.counts[2] & EMIT_ACCEL != 0 {
+        moved += accel_move(Vec3::ZERO, Vec3::from_slice(&e.accel[..3]), a[0]);
+    }
+    if e.mode[3] == HIT_KILL && moved.y <= ground_floor(moved, e, frame.world) {
+        return HIDDEN;
+    }
+    let p = clear_ground(moved, e, frame.world);
     write(e, frame.emitter_index, p, a[0], a[1])
 }
 
-/// A simulated emitter's slots between frames: the states and the velocity
-/// buffer (`sb_motion`), by local slot.
+/// A simulated emitter's slots between frames: the states and the motion
+/// buffer (`sb_motion`), by local slot: the drag velocity and serial bits,
+/// then the accelerated velocity and the age at landing (-1: none).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimSlots {
     pub states: Vec<State>,
-    pub motion: Vec<[f32; 4]>,
+    pub motion: Vec<[f32; 8]>,
 }
 impl SimSlots {
     /// `slots` empty slots (zeroed, as a fresh buffer).
     pub fn new(slots: u32) -> Self {
         Self {
             states: vec![[0.0; 24]; slots as usize],
-            motion: vec![[0.0; 4]; slots as usize],
+            motion: vec![[0.0; 8]; slots as usize],
         }
     }
 
@@ -326,7 +366,8 @@ impl SimSlots {
         let n = frame.slots;
         let (dt, t) = (frame.dt, frame.time);
         let (mut age, mut rate) = (0.0f32, 0.0f32);
-        let (mut p, mut v) = (Vec3::ZERO, Vec3::ZERO);
+        let (mut p, mut v, mut g) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        let mut landed = -1.0f32;
         let mut serial = 0u32;
         if e.counts[2] & EMIT_RESET == 0 {
             let s = &self.states[slot];
@@ -336,6 +377,8 @@ impl SimSlots {
             let m = self.motion[slot];
             v = Vec3::new(m[0], m[1], m[2]);
             serial = m[3].to_bits();
+            g = Vec3::new(m[4], m[5], m[6]);
+            landed = m[7];
         }
         let mut step = dt;
         let due = e.spawn[3];
@@ -348,6 +391,8 @@ impl SimSlots {
             step = dt * (1.0 - (j as f32 + rng(key, STREAM_TIME)) * e.recip[2]);
             p = transform(&frame.transform, spawn_point(e, key), 1.0);
             v = transform(&frame.transform, spawn_velocity(e, key), 0.0);
+            g = Vec3::ZERO;
+            landed = -1.0;
             age = 0.0;
         }
         if rate <= 0.0 {
@@ -359,16 +404,51 @@ impl SimSlots {
             if e.life[2] > 0.0 {
                 w = (frame.world.wind)(p, t - step);
             }
-            let moved = drag_move(p, v, w, e.life[2], step);
+            let mut moved = drag_move(p, v, w, e.life[2], step);
             v = drag_velocity(v, w, e.life[2], step);
-            p = clear_ground(moved, e, frame.world);
+            let a = Vec3::from_slice(&e.accel[..3]);
+            if e.counts[2] & EMIT_ACCEL != 0 {
+                moved += accel_move(g, a, step);
+                g += a * step;
+            }
             age += step;
+            p = moved;
+            if e.mode[3] == HIT_KEEP {
+                p = clear_ground(moved, e, frame.world);
+            } else {
+                let floor = ground_floor(moved, e, frame.world);
+                if moved.y <= floor {
+                    if e.mode[3] == HIT_KILL {
+                        self.states[slot] = HIDDEN;
+                        return;
+                    }
+                    p.y = floor;
+                    if v.y + g.y < 0.0 {
+                        v.y = 0.0;
+                        g.y = 0.0;
+                    }
+                    let k = (1.0 - e.hit[0] * step).max(0.0);
+                    v = Vec3::new(v.x * k, v.y, v.z * k);
+                    g = Vec3::new(g.x * k, g.y, g.z * k);
+                    if landed < 0.0 {
+                        landed = age;
+                    }
+                }
+            }
         }
         if age * rate >= 1.0 {
             self.states[slot] = HIDDEN;
             return;
         }
-        self.states[slot] = write(e, frame.emitter_index, p, age, rate);
-        self.motion[slot] = [v.x, v.y, v.z, f32::from_bits(serial)];
+        let mut fade = 1.0;
+        if landed >= 0.0 && e.hit[1] > 0.0 {
+            fade = 1.0 - (age - landed) * e.hit[1];
+            if fade <= 0.0 {
+                self.states[slot] = HIDDEN;
+                return;
+            }
+        }
+        self.states[slot] = write_faded(e, frame.emitter_index, p, age, rate, fade);
+        self.motion[slot] = [v.x, v.y, v.z, f32::from_bits(serial), g.x, g.y, g.z, landed];
     }
 }

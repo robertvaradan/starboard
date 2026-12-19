@@ -151,7 +151,7 @@ fn guard_the_continuous_text() {
     let text = [cw::EMITTER_BINDING, cw::HELPERS].concat();
     assert_eq!(
         fingerprint(&text),
-        7_391_325_296_554_450_323,
+        14_459_526_746_366_688_478,
         "{}",
         text.len()
     );
@@ -182,6 +182,8 @@ fn desc(shape: Shape) -> EmitterDesc {
         velocity: Vec3::new(0.0, 2.0, 0.0),
         spread: 0.0,
         drag: 0.0,
+        acceleration: Vec3::ZERO,
+        ground_hit: GroundHit::Keep,
         ground: None,
         size: OverLife(vec![(0.0, 0.1), (0.5, 0.4), (1.0, 0.0)]),
         color: OverLife(vec![
@@ -717,4 +719,265 @@ fn states_with_every_later_option_off_are_the_ones_first_shipped() {
         13_834_374_822_109_014_256,
         "update the pin only on purpose"
     );
+}
+
+// ----- Gravity and the ground -----
+
+/// The frames of one simulated emitter, as the table would drive it: the
+/// slots after each frame.
+fn run_sim(d: &EmitterDesc, world: &World, frames: u32, dt: f32) -> Vec<r::SimSlots> {
+    let n = d.slots_in_use();
+    let (mut ring, mut counter, mut sim) =
+        (Ring::new(n), SpawnCounter::default(), r::SimSlots::new(n));
+    let mut history = Vec::new();
+    let mut time = 0.0f32;
+    for k in 0..frames {
+        time += dt;
+        let due = counter.due(
+            &d.rate,
+            f64::from(time - dt),
+            f64::from(time),
+            (-3.0e38, 3.0e38),
+        );
+        let e = GpuEmitter::new(d, n).with_frame(ring.take(due), k == 0);
+        let frame = r::Frame {
+            transform: Mat4::IDENTITY,
+            time,
+            dt,
+            slots: n,
+            emitter_index: 0,
+            world,
+        };
+        sim.step(&e, &frame);
+        history.push(sim.clone());
+    }
+    history
+}
+
+/// One particle at the origin: a lone slot spawns every 3 s, and the first
+/// particle is the one followed.
+fn faller(hit: GroundHit) -> EmitterDesc {
+    EmitterDesc {
+        mode: Mode::Simulated,
+        rate: Rate::Constant(1.0 / 3.0),
+        lifetime: [100.0, 100.0],
+        velocity: Vec3::new(2.0, 0.0, 0.0),
+        acceleration: Vec3::new(0.0, -10.0, 0.0),
+        ground: Some(0.5),
+        ground_hit: hit,
+        budget: 1,
+        ..EmitterDesc::default()
+    }
+}
+
+fn flat_ground(height: f32) -> impl Fn(Vec2) -> f32 {
+    move |_| height
+}
+
+#[test]
+fn the_closed_form_is_the_launch_the_drag_and_the_pull() {
+    let mut d = desc(Shape::Point);
+    d.acceleration = Vec3::new(0.5, -9.0, 0.25);
+    d.velocity = Vec3::new(1.0, 6.0, 0.0);
+    let e = gpu(&d);
+    let w = World::calm();
+    for drag in [0.0f32, 1.5] {
+        d.drag = drag;
+        let e = gpu(&d);
+        for t in [3.3f32, 8.1, 40.0] {
+            let frame = looping_frame(&w, t);
+            for l in 0..d.slots_in_use() {
+                let a = r::loop_age(&e, l, t);
+                if a[0] < 0.0 {
+                    continue;
+                }
+                let s = r::loop_state(&e, &frame, l);
+                let key = r::loop_key(&e, l, a[2]);
+                let p0 = r::transform(&frame.transform, r::spawn_point(&e, key), 1.0);
+                let v0 = r::transform(&frame.transform, r::spawn_velocity(&e, key), 0.0);
+                let age = a[0];
+                let t2 = age * age;
+                let want =
+                    r::drag_move(p0, v0, Vec3::ZERO, drag, age) + d.acceleration * (0.5 * t2);
+                for (k, got) in s[12..15].iter().enumerate() {
+                    assert!(
+                        (got - want[k]).abs() <= 1e-4 * (1.0 + want[k].abs()),
+                        "drag {drag} t {t}: {got} vs {}",
+                        want[k]
+                    );
+                }
+            }
+        }
+    }
+    let _ = e;
+}
+
+#[test]
+fn simulated_steps_follow_the_closed_form_without_drag() {
+    let mut d = faller(GroundHit::Keep);
+    d.ground = None;
+    d.velocity = Vec3::new(2.0, 5.0, 0.0);
+    let history = run_sim(&d, &World::calm(), 100, 0.05);
+    // The particle spawns at time ~1 (rate 1/s) at the origin; every state
+    // after is p0 + v t + a t^2 / 2 at its age, whatever the step sizes.
+    let mut checked = 0;
+    for h in &history {
+        let s = h.states[0];
+        if s[20] > 0.2 {
+            let t = s[20];
+            let want = Vec3::new(2.0 * t, 5.0 * t - 5.0 * t * t, 0.0);
+            assert!(
+                (s[12] - want.x).abs() < 1e-4 && (s[13] - want.y).abs() < 1e-3,
+                "{s:?} vs {want}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 3, "{checked}");
+}
+
+fn heights(history: &[r::SimSlots]) -> Vec<(f32, [f32; 8], f32)> {
+    let first = history
+        .iter()
+        .find(|h| h.states[0][21] > 0.0)
+        .map(|h| h.motion[0][3].to_bits());
+    history
+        .iter()
+        .filter(|h| h.states[0][21] > 0.0 && Some(h.motion[0][3].to_bits()) == first)
+        .map(|h| (h.states[0][13], h.motion[0], h.states[0][19]))
+        .collect()
+}
+
+#[test]
+fn a_settled_particle_rests_on_the_ground_without_jitter_and_skids_to_a_stop() {
+    let mut d = faller(GroundHit::Settle {
+        friction: 4.0,
+        fade: None,
+    });
+    d.velocity = Vec3::new(2.0, 6.0, 0.0);
+    // Thrown up from y = 0 above a ground at -1 (clearance 0.5, so it rests
+    // at -0.5): it falls back onto the ground.
+    let ground = flat_ground(-1.0);
+    let world = World {
+        wind: &|_, _| Vec3::ZERO,
+        ground: &ground,
+    };
+    let history = run_sim(&d, &world, 160, 0.05);
+    let seen = heights(&history);
+    assert!(seen.iter().any(|(y, ..)| *y > 1.0), "it flew first");
+    let mut landed_at = None;
+    for (k, (y, m, _)) in seen.iter().enumerate() {
+        assert!(*y >= -0.5, "never under the ground plus clearance: {y}");
+        if m[7] >= 0.0 && landed_at.is_none() {
+            landed_at = Some(k);
+        }
+        if landed_at.is_some_and(|l| k > l) {
+            assert_eq!(
+                *y, -0.5,
+                "rests exactly on the ground, no bounce or sink (frame {k})"
+            );
+            assert!(
+                m[1] + m[5] <= 0.0 && m[1] == 0.0 && m[5] == 0.0,
+                "no vertical velocity kept: {m:?}"
+            );
+        }
+    }
+    let last = seen.last().unwrap().1;
+    assert!(landed_at.is_some(), "it landed");
+    assert!(
+        last[0].abs() < 1e-2 && last[4].abs() < 1e-2,
+        "friction stopped it: {last:?}"
+    );
+}
+
+#[test]
+fn keep_leaves_the_velocity_alone_and_kill_and_fade_end_the_particle() {
+    let ground = flat_ground(-1.0);
+    let world = World {
+        wind: &|_, _| Vec3::ZERO,
+        ground: &ground,
+    };
+    let run = |hit| {
+        let mut d = faller(hit);
+        d.velocity = Vec3::new(2.0, 6.0, 0.0);
+        heights(&run_sim(&d, &world, 160, 0.05))
+    };
+    // Keep: the clearance holds the position but the fall goes on.
+    let keep = run(GroundHit::Keep);
+    let last = keep.last().unwrap();
+    assert_eq!(last.0, -0.5);
+    assert!(
+        last.1[5] < -10.0,
+        "still falling in its velocity: {:?}",
+        last.1
+    );
+    assert!(last.1[7] < 0.0, "never marked as landed");
+    // Kill: the one particle ends at its landing (about 0.7 s after launch).
+    let kill = run(GroundHit::Kill);
+    assert!(kill.len() < keep.len(), "{} vs {}", kill.len(), keep.len());
+    assert!(kill.iter().all(|(y, ..)| *y > -0.5), "{kill:?}");
+    // Fade: colour (alpha) falls linearly over the fade, then the particle ends.
+    let fade = run(GroundHit::Settle {
+        friction: 4.0,
+        fade: Some(0.5),
+    });
+    let landed: Vec<_> = fade.iter().filter(|(_, m, _)| m[7] >= 0.0).collect();
+    assert!(
+        landed.len() >= 8 && landed.len() <= 11,
+        "{} frames of fading at 20 per second",
+        landed.len()
+    );
+    let alphas: Vec<f32> = landed.iter().map(|(_, _, a)| *a).collect();
+    assert!(alphas.windows(2).all(|w| w[1] < w[0]), "{alphas:?}");
+    assert!(
+        alphas[0] > 0.9 && *alphas.last().unwrap() < 0.2,
+        "{alphas:?}"
+    );
+}
+
+#[test]
+fn looping_particles_rest_on_the_ground_or_end_there() {
+    let ground = |xz: Vec2| 0.25 * xz.x;
+    let world = World {
+        wind: &|_, _| Vec3::ZERO,
+        ground: &ground,
+    };
+    for hit in [
+        GroundHit::Keep,
+        GroundHit::Settle {
+            friction: 2.0,
+            fade: Some(1.0),
+        },
+        GroundHit::Kill,
+    ] {
+        let mut d = desc(Shape::Disc { radius: 1.0 });
+        d.velocity = Vec3::new(1.0, 4.0, 0.0);
+        d.acceleration = Vec3::new(0.0, -9.0, 0.0);
+        d.ground = Some(0.1);
+        d.ground_hit = hit;
+        let e = gpu(&d);
+        let (mut shown, mut resting) = (0, 0);
+        for t in [3.0f32, 9.7, 20.25] {
+            let frame = looping_frame(&world, t);
+            for l in 0..d.slots_in_use() {
+                let s = r::loop_state(&e, &frame, l);
+                if s[20] <= 0.0 {
+                    continue;
+                }
+                shown += 1;
+                let floor = 0.25 * s[12] + 0.1;
+                assert!(s[13] >= floor, "{hit:?}: under the ground {s:?}");
+                resting += usize::from(s[13] == floor);
+                if hit == GroundHit::Kill {
+                    assert!(s[13] > floor, "a killed particle shows: {s:?}");
+                }
+            }
+        }
+        assert!(shown > 10);
+        assert_eq!(
+            resting > 0,
+            hit != GroundHit::Kill,
+            "{hit:?}: {resting} resting of {shown}"
+        );
+    }
 }

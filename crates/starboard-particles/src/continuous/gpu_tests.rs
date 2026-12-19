@@ -203,8 +203,8 @@ impl Rig {
         floats(&read_buffer(
             &self.g,
             &buffer,
-            u64::from(range.start) * 16,
-            u64::from(range.end - range.start) * 16,
+            u64::from(range.start) * 32,
+            u64::from(range.end - range.start) * 32,
         ))
     }
 
@@ -367,6 +367,8 @@ fn exact_desc(mode: Mode, shape: Shape) -> EmitterDesc {
         velocity: Vec3::new(0.5, 2.0, -1.0),
         spread: 0.0,
         drag: 0.0,
+        acceleration: Vec3::ZERO,
+        ground_hit: GroundHit::Keep,
         ground: None,
         size: OverLife(vec![(0.0, 0.5), (0.5, 1.0), (1.0, 0.5)]),
         color: OverLife(vec![
@@ -443,7 +445,7 @@ fn looping_emitters_equal_the_cpu_mirror_bit_for_bit_and_seek_back() {
     for (n, d) in descs.iter().enumerate() {
         let want = mirror_gpu(d);
         assert_eq!(
-            &uploaded[n * 288..(n + 1) * 288],
+            &uploaded[n * EMITTER_BYTES as usize..(n + 1) * EMITTER_BYTES as usize],
             bytemuck::bytes_of(&want),
             "emitter {n}"
         );
@@ -692,8 +694,8 @@ fn check_sim(rig: &mut Rig, id: EmitterId, mirror: &SimMirror, tolerance: u32, w
             continue;
         }
         let want = mirror.slots.motion[slot];
-        for k in 0..4 {
-            let g = motion[slot * 4 + k];
+        for k in 0..8 {
+            let g = motion[slot * 8 + k];
             let ok = if k == 3 {
                 g.to_bits() == want[3].to_bits()
             } else {
@@ -877,6 +879,8 @@ fn still_quad(size: f32, color: Vec4, kind: u32, seed: u32, single: bool) -> Emi
         velocity: Vec3::ZERO,
         spread: 0.0,
         drag: 0.0,
+        acceleration: Vec3::ZERO,
+        ground_hit: GroundHit::Keep,
         ground: None,
         size: OverLife::constant(size),
         color: OverLife::constant(color),
@@ -1031,9 +1035,9 @@ fn billboards_are_hard_edged_depth_tested_fogged_and_lit_through_the_hooks() {
 
 // ----- Wind and ground from the game -----
 
-#[test]
-fn wind_and_ground_come_from_the_games_resources_through_the_hooks() {
-    let Some(g) = gpu() else { return };
+/// A rig whose wind and ground come from a game resource: `wind` xyz, 0 and
+/// `ground` base, slope per metre of x, 0, 0 (dyadic numbers keep sums exact).
+fn field_rig(g: Gpu, wind: [f32; 4], ground: [f32; 4]) -> Rig {
     let visibility = wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::VERTEX_FRAGMENT;
     let field = g.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("field"),
@@ -1041,9 +1045,6 @@ fn wind_and_ground_come_from_the_games_resources_through_the_hooks() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    // wind xyz, 0; ground base, slope, 0, 0: dyadic numbers.
-    let wind = [4.0f32, 0.0, 2.0, 0.0];
-    let ground = [0.5f32, 0.25, 0.0, 0.0];
     g.queue
         .write_buffer(&field, 0, bytemuck::cast_slice(&[wind, ground]));
     let options = RigOptions {
@@ -1070,13 +1071,19 @@ fn wind_and_ground_come_from_the_games_resources_through_the_hooks() {
         ..Default::default()
     };
     let mut rig = Rig::new(g, options);
-    let field_entry = field.clone();
     rig.p()
         .set_slots(&[wgpu::BindGroupEntry {
             binding: 0,
-            resource: field_entry.as_entire_binding(),
+            resource: field.as_entire_binding(),
         }])
         .unwrap();
+    rig
+}
+
+#[test]
+fn wind_and_ground_come_from_the_games_resources_through_the_hooks() {
+    let Some(g) = gpu() else { return };
+    let mut rig = field_rig(g, [4.0, 0.0, 2.0, 0.0], [0.5, 0.25, 0.0, 0.0]);
     let program = rig.program("dust", 64);
     let world = World {
         wind: &|_, _| Vec3::new(4.0, 0.0, 2.0),
@@ -1142,4 +1149,164 @@ fn wind_and_ground_come_from_the_games_resources_through_the_hooks() {
     assert!(lifted > 20, "the ground held particles up ({lifted})");
     assert!(blown > 5, "the wind carried particles off ({blown})");
     eprintln!("wind and ground: worst difference {worst} ulps");
+}
+
+// ----- Gravity and landing -----
+
+/// Powers of two keep every product of the standard recipe exact.
+const PULL: Vec3 = Vec3::new(0.5, -8.0, 0.25);
+
+#[test]
+fn gravity_equals_the_cpu_mirror_looping_with_seeks_and_simulated() {
+    let Some(g) = gpu() else { return };
+    let mut rig = Rig::plain(g);
+    let program = rig.program("geyser", 128);
+    let mut looping = exact_desc(Mode::Looping, Shape::Disc { radius: 2.0 });
+    looping.acceleration = PULL;
+    looping.velocity = Vec3::new(0.5, 8.0, 1.0);
+    let mut sim = exact_desc(
+        Mode::Simulated,
+        Shape::Box {
+            half_extents: Vec3::new(1.0, 0.5, 2.0),
+        },
+    );
+    sim.acceleration = PULL;
+    sim.velocity = Vec3::new(0.5, 8.0, 1.0);
+    sim.budget = 48;
+    let at = Vec3::new(3.0, 1.0, -2.0);
+    let lid = rig.add(program, looping.clone(), at);
+    let sid = rig.add(program, sim.clone(), at);
+    let calm = World::calm();
+    let le = mirror_gpu(&looping);
+    let mut seen: Vec<(f32, Vec<u32>)> = Vec::new();
+    let mut fell = 0;
+    for time in [0.0f32, 0.3, 1.1, 2.75, 7.0, 1.1, 0.3, 123.456, 0.0, 1.1] {
+        rig.step(time, 0.0);
+        let range = rig.emitters.slots(lid).unwrap();
+        let slots = range.end - range.start;
+        let got = rig.states(range);
+        let want = looping_want(&le, at, 0, time, &calm, slots);
+        compare_states(&got, &want, 0, 8, &format!("looping t {time}"));
+        // Ballistic: by the end of its life a particle is below where it
+        // would be without the pull.
+        fell += got
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .filter(|s| s[20] > 0.5 && s[13] < at.y + 8.0 * s[20] - 1.0)
+            .count();
+        let bits = bits(&got);
+        match seen.iter().find(|(t, _)| *t == time) {
+            Some((_, first)) => assert_eq!(&bits, first, "t {time} replayed differently"),
+            None => seen.push((time, bits)),
+        }
+    }
+    assert!(fell > 0, "the pull bent the paths");
+    // Simulated: the same, frame by frame, velocities included.
+    rig.emitters.reset();
+    let mut mirror = SimMirror::new(sim, at, 1);
+    let mut time = 0.0f32;
+    for k in 0..24 {
+        time += 0.25;
+        rig.step(time, 0.25);
+        mirror.frame(time, 0.25, &calm);
+        check_sim(&mut rig, sid, &mirror, 0, &format!("sim frame {k}"));
+    }
+}
+
+#[test]
+fn particles_land_settle_and_end_on_the_ground_like_the_mirror() {
+    let Some(g) = gpu() else { return };
+    // Wind none; the ground is 0.5 + 0.25 x.
+    let mut rig = field_rig(g, [0.0; 4], [0.5, 0.25, 0.0, 0.0]);
+    let program = rig.program("geyser", 256);
+    let world = World {
+        wind: &|_, _| Vec3::ZERO,
+        ground: &|xz: Vec2| 0.5 + xz.x * 0.25,
+    };
+    let base = |mode: Mode, hit: GroundHit| {
+        let mut d = exact_desc(mode, Shape::Disc { radius: 1.0 });
+        d.rate = Rate::Constant(16.0);
+        d.lifetime = [2.0, 3.0];
+        d.velocity = Vec3::new(1.0, 4.0, 0.5);
+        d.acceleration = Vec3::new(0.0, -8.0, 0.0);
+        d.ground = Some(0.25);
+        d.ground_hit = hit;
+        d.budget = 64;
+        d
+    };
+    let hits = [
+        GroundHit::Keep,
+        GroundHit::Settle {
+            friction: 2.0,
+            fade: None,
+        },
+        GroundHit::Settle {
+            friction: 2.0,
+            fade: Some(0.5),
+        },
+        GroundHit::Kill,
+    ];
+    let at = Vec3::new(1.0, 3.0, 1.0);
+    let (mut looping, mut simulated) = (Vec::new(), Vec::new());
+    for (n, hit) in hits.into_iter().enumerate() {
+        let mut l = base(Mode::Looping, hit);
+        l.seed += n as u32;
+        looping.push((rig.add(program, l.clone(), at), l));
+        let mut s = base(Mode::Simulated, hit);
+        s.seed += 10 + n as u32;
+        let id = rig.add(program, s.clone(), at);
+        simulated.push((id, SimMirror::new(s, at, 2 * n as u32 + 1)));
+    }
+    let mut time = 0.0f32;
+    let mut landed = [0usize; 4];
+    let mut live = [0usize; 4];
+    for k in 0..40 {
+        time += 0.125;
+        rig.step(time, 0.125);
+        for (n, (id, l)) in looping.iter().enumerate() {
+            let range = rig.emitters.slots(*id).unwrap();
+            let slots = range.end - range.start;
+            let got = rig.states(range);
+            let want = looping_want(&mirror_gpu(l), at, 2 * n as u32, time, &world, slots);
+            compare_states(&got, &want, 8, 8, &format!("looping {n} frame {k}"));
+            for s in got.as_chunks::<24>().0.iter().filter(|s| s[20] > 0.0) {
+                let floor = 0.5 + s[12] * 0.25 + 0.25;
+                assert!(s[13] >= floor - 1e-4, "looping {n} under the ground: {s:?}");
+                if matches!(l.ground_hit, GroundHit::Kill) {
+                    assert!(s[13] > floor, "a killed looping particle shows {s:?}");
+                }
+            }
+        }
+        for (n, (id, mirror)) in simulated.iter_mut().enumerate() {
+            mirror.frame(time, 0.125, &world);
+            check_sim(&mut rig, *id, mirror, 8, &format!("sim {n} frame {k}"));
+            let range = rig.emitters.slots(*id).unwrap();
+            let motion = rig.motion(range.clone());
+            for (slot, s) in rig.states(range).as_chunks::<24>().0.iter().enumerate() {
+                if s[20] <= 0.0 {
+                    continue;
+                }
+                live[n] += 1;
+                let floor = 0.5 + s[12] * 0.25 + 0.25;
+                assert!(s[13] >= floor - 1e-4, "sim {n} under the ground: {s:?}");
+                let m = &motion[slot * 8..slot * 8 + 8];
+                if m[7] >= 0.0 {
+                    landed[n] += 1;
+                    if n > 0 && n < 3 {
+                        assert_eq!(m[1] + m[5], 0.0, "sim {n} settled keeps no fall: {m:?}");
+                    }
+                }
+            }
+        }
+    }
+    // Keep never lands; Settle does and stays; the fading one ends sooner;
+    // Kill ends at the first touch.
+    assert_eq!(landed[0], 0);
+    assert!(landed[1] > 20, "settled particles {landed:?}");
+    assert!(
+        live[2] < live[1],
+        "fading ones end sooner ({live:?}) than resting ones"
+    );
+    assert!(live[3] < live[1], "killed ones end at once ({live:?})");
 }

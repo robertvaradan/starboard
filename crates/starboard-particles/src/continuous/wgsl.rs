@@ -28,9 +28,15 @@ struct SbEmitter {
     color_at: vec4<f32>,
     color_inv: vec4<f32>,
     counts: vec4<u32>,
+    accel: vec4<f32>,
+    hit: vec4<f32>,
 };
 const SB_EMIT_GROUND: u32 = 1u;
 const SB_EMIT_RESET: u32 = 2u;
+const SB_EMIT_ACCEL: u32 = 4u;
+const SB_HIT_KEEP: u32 = 0u;
+const SB_HIT_SETTLE: u32 = 1u;
+const SB_HIT_KILL: u32 = 2u;
 const SB_STREAM_POINT: u32 = 0u;
 const SB_STREAM_CONE: u32 = 16u;
 const SB_STREAM_LIFE: u32 = 32u;
@@ -39,8 +45,9 @@ const SB_STREAM_FREE: u32 = 64u;
 @group(1) @binding(2) var<storage, read> sb_emitters: array<SbEmitter>;
 ";
 
-/// Binding 5: the velocity of each simulated particle (and its serial in
-/// `w`, as bits), indexed by state slot.
+/// Binding 5: two `vec4` per state slot for each simulated particle: the
+/// drag velocity and the serial (as bits in `w`), then the accelerated
+/// velocity and the age at landing (-1: not landed).
 pub const MOTION_BINDING: &str = "\
 @group(1) @binding(5) var<storage, read_write> sb_motion: array<vec4<f32>>;
 ";
@@ -182,15 +189,33 @@ fn sb_clear_ground(p: vec3<f32>, e: SbEmitter) -> vec3<f32> {
     return vec3<f32>(p.x, max(p.y, g + e.life.w), p.z);
 }
 
+// Where `a` pushes a particle that has already gathered the velocity `g` from it, after `t`.
+fn sb_accel_move(g: vec3<f32>, a: vec3<f32>, t: f32) -> vec3<f32> {
+    return g * t + a * 0.5 * t * t;
+}
+// The height the emitter keeps particles above at `p` (SB_NO_GROUND: none).
+fn sb_ground_floor(p: vec3<f32>, e: SbEmitter) -> f32 {
+    if (e.counts.z & SB_EMIT_GROUND) == 0u { return SB_NO_GROUND; }
+    let g = sb_ground(p.xz);
+    if g <= SB_NO_GROUND { return SB_NO_GROUND; }
+    return g + e.life.w;
+}
+
 // ----- The standard recipe -----
 // transform: placement and size (world space), colour over life, params: age, aging rate (1 / life),
 // fog kind (bits), emitter index.
-fn sb_continuous_write(i: SbInstance, e: SbEmitter, slot: u32, p: vec3<f32>, age: f32, rate: f32) {
+// `fade` (below 1) scales the colour: a landed particle fading out.
+fn sb_continuous_write_faded(i: SbInstance, e: SbEmitter, slot: u32, p: vec3<f32>, age: f32, rate: f32, fade: f32) {
     let f = age * rate;
     let s = sb_size_over_life(e, f);
+    var c = sb_color_over_life(e, f);
+    if fade < 1.0 { c = c * fade; }
     sb_write(slot, mat4x4<f32>(vec4<f32>(s, 0.0, 0.0, 0.0), vec4<f32>(0.0, s, 0.0, 0.0),
-        vec4<f32>(0.0, 0.0, s, 0.0), vec4<f32>(p, 1.0)), sb_color_over_life(e, f),
+        vec4<f32>(0.0, 0.0, s, 0.0), vec4<f32>(p, 1.0)), c,
         vec4<f32>(age, rate, bitcast<f32>(e.mode.y), f32(i.slots.z)));
+}
+fn sb_continuous_write(i: SbInstance, e: SbEmitter, slot: u32, p: vec3<f32>, age: f32, rate: f32) {
+    sb_continuous_write_faded(i, e, slot, p, age, rate, 1.0);
 }
 fn sb_loop_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
     let t = i.time.x;
@@ -201,8 +226,11 @@ fn sb_loop_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
     let v0 = (i.transform * vec4<f32>(sb_spawn_velocity(e, key), 0.0)).xyz;
     var w = vec3<f32>(0.0);
     if e.life.z > 0.0 { w = sb_wind(p0, t - a.x); }
-    let p = sb_clear_ground(sb_drag_move(p0, v0, w, e.life.z, a.x), e);
-    sb_continuous_write(i, e, slot, p, a.x, a.y);
+    var moved = sb_drag_move(p0, v0, w, e.life.z, a.x);
+    if (e.counts.z & SB_EMIT_ACCEL) != 0u { moved = moved + sb_accel_move(vec3<f32>(0.0), e.accel.xyz, a.x); }
+    // No memory of a landing: Keep and Settle rest on the ground, Kill ends the particle there.
+    if e.mode.w == SB_HIT_KILL && moved.y <= sb_ground_floor(moved, e) { sb_hide(slot); return; }
+    sb_continuous_write(i, e, slot, sb_clear_ground(moved, e), a.x, a.y);
 }
 fn sb_sim_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
     let n = i.slots.y;
@@ -212,14 +240,20 @@ fn sb_sim_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
     var rate = 0.0;
     var p = vec3<f32>(0.0);
     var v = vec3<f32>(0.0);
+    var g = vec3<f32>(0.0);
+    var landed = -1.0;
     var serial = 0u;
     if (e.counts.z & SB_EMIT_RESET) == 0u {
         let s = sb_particles[slot];
         age = s.params.x;
         rate = s.params.y;
         p = s.transform[3].xyz;
-        v = sb_motion[slot].xyz;
-        serial = bitcast<u32>(sb_motion[slot].w);
+        let m = sb_motion[2u * slot];
+        let m2 = sb_motion[2u * slot + 1u];
+        v = m.xyz;
+        serial = bitcast<u32>(m.w);
+        g = m2.xyz;
+        landed = m2.w;
     }
     var step = dt;
     let due = e.spawn.w;
@@ -232,20 +266,50 @@ fn sb_sim_update(i: SbInstance, e: SbEmitter, local: u32, slot: u32) {
         step = dt * (1.0 - (f32(j) + sb_rng(key, SB_STREAM_TIME)) * e.recip.z);
         p = (i.transform * vec4<f32>(sb_spawn_point(e, key), 1.0)).xyz;
         v = (i.transform * vec4<f32>(sb_spawn_velocity(e, key), 0.0)).xyz;
+        g = vec3<f32>(0.0);
+        landed = -1.0;
         age = 0.0;
     }
     if rate <= 0.0 { sb_hide(slot); return; }
     if step > 0.0 {
         var w = vec3<f32>(0.0);
         if e.life.z > 0.0 { w = sb_wind(p, t - step); }
-        let moved = sb_drag_move(p, v, w, e.life.z, step);
+        var moved = sb_drag_move(p, v, w, e.life.z, step);
         v = sb_drag_velocity(v, w, e.life.z, step);
-        p = sb_clear_ground(moved, e);
+        if (e.counts.z & SB_EMIT_ACCEL) != 0u {
+            moved = moved + sb_accel_move(g, e.accel.xyz, step);
+            g = g + e.accel.xyz * step;
+        }
         age += step;
+        p = moved;
+        if e.mode.w == SB_HIT_KEEP {
+            p = sb_clear_ground(moved, e);
+        } else {
+            let floor = sb_ground_floor(moved, e);
+            if moved.y <= floor {
+                if e.mode.w == SB_HIT_KILL { sb_hide(slot); return; }
+                // Settle: rest on the ground, lose the vertical velocity, skid.
+                p.y = floor;
+                if v.y + g.y < 0.0 {
+                    v.y = 0.0;
+                    g.y = 0.0;
+                }
+                let k = max(1.0 - e.hit.x * step, 0.0);
+                v = vec3<f32>(v.x * k, v.y, v.z * k);
+                g = vec3<f32>(g.x * k, g.y, g.z * k);
+                if landed < 0.0 { landed = age; }
+            }
+        }
     }
     if age * rate >= 1.0 { sb_hide(slot); return; }
-    sb_continuous_write(i, e, slot, p, age, rate);
-    sb_motion[slot] = vec4<f32>(v, bitcast<f32>(serial));
+    var fade = 1.0;
+    if landed >= 0.0 && e.hit.y > 0.0 {
+        fade = 1.0 - (age - landed) * e.hit.y;
+        if fade <= 0.0 { sb_hide(slot); return; }
+    }
+    sb_continuous_write_faded(i, e, slot, p, age, rate, fade);
+    sb_motion[2u * slot] = vec4<f32>(v, bitcast<f32>(serial));
+    sb_motion[2u * slot + 1u] = vec4<f32>(g, landed);
 }
 fn sb_continuous_update(i: SbInstance, local: u32, slot: u32) {
     let e = sb_emitters[i.slots.z];

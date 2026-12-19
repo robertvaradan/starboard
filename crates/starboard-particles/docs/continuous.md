@@ -77,6 +77,46 @@ The standard recipe calls `sb_wind` and (when the description has
 `ground: Some(clearance)`) `sb_ground`. Without hooks the air is calm and
 the ground is far below.
 
+## Gravity
+
+`EmitterDesc::acceleration` is a constant acceleration in m/s², in world
+space whatever the emitter's orientation (default zero). A particle born at
+`p0` with velocity `v0` into wind `w` is, `t` seconds later,
+
+    p = p0 + w t + (v0 - w) t / (1 + drag t / 2) + a t² / 2
+
+so the drag still relaxes the *launch* velocity towards the wind, and the
+acceleration comes on top, **undamped**: a falling particle keeps
+accelerating, there is no terminal velocity (a snowflake that should fall at
+a steady speed wants a launch velocity downwards and no acceleration). The
+law is a pure function of the age, so looping emitters evaluate it in closed
+form, seeks included. Simulated emitters keep the velocity gathered from the
+acceleration (`g`) next to the drag velocity and integrate each step
+exactly (`p += g dt + a dt² / 2`, `g += a dt`), so they follow the same
+law up to rounding until they reach the ground. No division, `exp`, `sin`
+or `cos` is added on the GPU. A zero acceleration is a flag that skips the
+new terms: the states are the ones of an emitter without the field.
+
+## The ground
+
+With `ground: Some(clearance)` particles stay at least `clearance` above
+`sb_ground` at their own place. `EmitterDesc::ground_hit` says what else
+happens on reaching it (default `Settle { friction: 3, fade: None }`;
+`Keep` is the first release's behaviour):
+
+| | Simulated (exact, per step) | Looping (stateless) |
+|---|---|---|
+| `Keep` | position held above the ground; velocity untouched, so the fall goes on | position held above the ground |
+| `Settle { friction, fade }` | rests on the ground; a downward velocity (drag velocity plus gathered) is zeroed; while pressing on the ground the horizontal velocity keeps `max(0, 1 - friction dt)` of itself each step; with `fade` the colour (rgb and alpha) falls linearly to nothing over `fade` seconds from the landing and the particle then ends | the same as `Keep`: no memory of a landing, so no skid and no fade |
+| `Kill` | the particle ends at its first step at or under the ground | hidden whenever its path is at or under the ground, so it ends at its first landing, and would show again if the ground fell away under it |
+
+A particle that falls back (a geyser) lands once, stays on the ground
+without jitter or tunnelling (the same step presses it down and the ground
+puts it back), and with friction comes to a stop. A looping particle on a
+slope slides along the surface with the path's horizontal motion: it cannot
+be told how long it has been there. The fade scales the whole colour, so
+additive, alpha and smoke draws vanish and an opaque draw only darkens.
+
 ## Writing your own recipe
 
 The helpers (random streams, shapes, cones, life curves, drag, ground
@@ -118,13 +158,10 @@ Rust (`reference`), so they are the same bits on every machine.
 
 ## Limits to know
 
-- No gravity or acceleration in `EmitterDesc`; give a plume its lift with
-  `velocity`, or use a game recipe.
+- Acceleration is not damped by drag (no terminal velocity).
 - Positions and directions come from 12-bit randoms, so points sit on a
   4096-step lattice (invisible at particle sizes, kept so products stay
   exact).
-- A simulated particle at the ground is lifted to the clearance but its
-  vertical velocity is not zeroed.
 - A failed `upload` partway through can leave the earlier programs'
   batches queued for that frame.
 - Everything stays within default WebGPU limits, runs on one thread and

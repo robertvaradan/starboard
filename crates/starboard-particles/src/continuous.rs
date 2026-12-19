@@ -43,7 +43,9 @@
 //! A program built with [`Emitters::options`] (or [`Emitters::add_program`])
 //! gets two more bindings in the base's group 1: binding 2, `sb_emitters`,
 //! one `SbEmitter` per emitter written by [`Emitters::upload`], and binding
-//! 5, `sb_motion`, the velocity of each simulated particle by state slot.
+//! 5, `sb_motion`, two `vec4` per state slot for each simulated particle:
+//! its drag velocity and serial, then the velocity it has gathered from the
+//! acceleration and the age at which it landed (-1: not yet).
 //! The helpers below come with binding 2. Each emitter's `SbInstance`
 //! carries its placement (`transform`), the clock (`time.x`), this frame's
 //! step (`time.w`, simulated only) and its index into `sb_emitters`
@@ -58,7 +60,7 @@
 //!     timing: vec4<f32>,         // looping cycle period (s), cos(half-angle), spawn window start, end (the game's clock)
 //!     recip: vec4<f32>,          // 1/period, 1/slots in use, 1/particles due this frame (simulated), 0
 //!     spawn: vec4<u32>,          // seed, slots in use, ring head and particles due this frame (simulated)
-//!     mode: vec4<u32>,           // mode (0 looping, 1 simulated), fog kind, particles spawned so far (simulated), 0
+//!     mode: vec4<u32>,           // mode (0 looping, 1 simulated), fog kind, particles spawned so far (simulated), ground hit (SB_HIT_*)
 //!     size: vec4<f32>,           // up to four sizes (m) over life
 //!     size_at: vec4<f32>,        // their life fractions, rising
 //!     size_inv: vec4<f32>,       // 1 / (size_at[k+1] - size_at[k])
@@ -66,9 +68,15 @@
 //!     color_at: vec4<f32>,
 //!     color_inv: vec4<f32>,      // the same for colour
 //!     counts: vec4<u32>,         // size keys, colour keys, flags (SB_EMIT_*), 0
+//!     accel: vec4<f32>,          // acceleration xyz (m/s², world space), 0
+//!     hit: vec4<f32>,            // ground friction (1/s), 1 / fade seconds (0: none), 0, 0
 //! };
 //! const SB_EMIT_GROUND: u32 = 1u; // counts.z: keep particles life.w above sb_ground
 //! const SB_EMIT_RESET: u32 = 2u;  // counts.z: simulated slots start empty this frame
+//! const SB_EMIT_ACCEL: u32 = 4u;  // counts.z: accel is not zero
+//! const SB_HIT_KEEP: u32 = 0u;    // mode.w: the position is held above the ground, nothing else
+//! const SB_HIT_SETTLE: u32 = 1u;  // mode.w: rest, lose the vertical velocity, skid, fade
+//! const SB_HIT_KILL: u32 = 2u;    // mode.w: end at the ground
 //! // The emitter's state slots and budget are its SbInstance.slots (first,
 //! // count): the one source, kept by SlotAllocator.
 //! @group(1) @binding(2) var<storage, read> sb_emitters: array<SbEmitter>;
@@ -99,9 +107,15 @@
 //! fn sb_drag_move(p, v, w: vec3<f32>, drag, t: f32) -> vec3<f32>
 //! fn sb_drag_velocity(v, w: vec3<f32>, drag, t: f32) -> vec3<f32>
 //! fn sb_clear_ground(p: vec3<f32>, e: SbEmitter) -> vec3<f32>
+//! // The constant acceleration: where it moves a particle in t seconds (g: the
+//! // velocity it has gathered; 0 from rest). Not damped by the drag.
+//! fn sb_accel_move(g: vec3<f32>, a: vec3<f32>, t: f32) -> vec3<f32>
+//! // The height particles are kept above at p (SB_NO_GROUND: none).
+//! fn sb_ground_floor(p: vec3<f32>, e: SbEmitter) -> f32
 //! // The standard recipe, in pieces a game recipe may call:
 //! fn sb_loop_update(i, e, local, slot)    fn sb_sim_update(i, e, local, slot)
 //! fn sb_continuous_write(i, e, slot, p, age, rate)
+//! fn sb_continuous_write_faded(i, e, slot, p, age, rate, fade)  // colour times fade
 //! fn sb_continuous_update(i, local, slot)
 //! ```
 //!
@@ -113,6 +127,15 @@
 //! [`billboard`] is a ready one: hard-edged, depth-tested, lit through
 //! `sb_light` (or not) and fogged through `sb_fog` with the emitter's kind
 //! (`SB_PARTICLE` unless the game gives its own).
+//!
+//! The motion law of a particle born at `p0` with velocity `v0` into wind
+//! `w`, `t` seconds ago, is `p = p0 + w t + (v0 - w) t / (1 + drag t / 2) +
+//! a t² / 2`: the launch velocity relaxes towards the wind and the
+//! acceleration `a` comes on top of that, undamped (there is no terminal
+//! velocity). Looping emitters evaluate it in closed form; simulated
+//! ones integrate it step by step (each step is exact for a constant
+//! acceleration) and so agree with it up to rounding until the ground is
+//! reached.
 //!
 //! The drag law (`drag` per second towards the wind): velocity relaxes as
 //! `1 / (1 + drag t / 2)²`, which starts at the rate of `exp(-drag t)` and
@@ -139,8 +162,11 @@ mod gpu_tests;
 mod text_tests;
 
 pub use count::{MAX_DUE, Ring, Spawn, SpawnCounter};
-pub use desc::{EmitterDesc, MAX_KEYS, Mode, OverLife, Rate, Shape};
-pub use gpu_emitter::{EMIT_GROUND, EMIT_RESET, EMITTER_BYTES, GpuEmitter, WINDOW_OPEN};
+pub use desc::{EmitterDesc, GroundHit, MAX_KEYS, Mode, OverLife, Rate, Shape};
+pub use gpu_emitter::{
+    EMIT_ACCEL, EMIT_GROUND, EMIT_RESET, EMITTER_BYTES, GpuEmitter, HIT_KEEP, HIT_KILL, HIT_SETTLE,
+    WINDOW_OPEN,
+};
 pub use schedule::Schedule;
 pub use table::{EmitterId, SlotSource};
 
@@ -163,7 +189,7 @@ impl Emitters {
         let table = Table::new(capacity)?;
         let limits = device.limits();
         let emitter_bytes = u64::from(capacity) * EMITTER_BYTES;
-        let motion_bytes = u64::from(particles.config().state_slots) * 16;
+        let motion_bytes = u64::from(particles.config().state_slots) * 32;
         for (what, bytes) in [("emitters", emitter_bytes), ("velocities", motion_bytes)] {
             ensure!(
                 bytes <= u64::from(limits.max_storage_buffer_binding_size)

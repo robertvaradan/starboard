@@ -330,6 +330,7 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::continuous::GroundHit;
     use crate::continuous::{OverLife, Shape};
     use glam::Vec4;
     use starboard_render::wgsl::SB_PARTICLE;
@@ -343,6 +344,8 @@ mod tests {
             velocity: Vec3::Y,
             spread: 0.0,
             drag: 0.0,
+            acceleration: Vec3::ZERO,
+            ground_hit: GroundHit::Keep,
             ground: None,
             size: OverLife::constant(1.0),
             color: OverLife::constant(Vec4::ONE),

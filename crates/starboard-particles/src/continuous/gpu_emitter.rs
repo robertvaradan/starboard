@@ -1,14 +1,22 @@
 //! `SbEmitter` as the GPU reads it, built from an [`EmitterDesc`].
 use super::count::Spawn;
-use super::desc::{EmitterDesc, Mode, Shape};
+use super::desc::{EmitterDesc, GroundHit, Mode, Shape};
 use bytemuck::{Pod, Zeroable};
 
 /// Bytes per emitter (`SbEmitter`).
-pub const EMITTER_BYTES: u64 = 288;
+pub const EMITTER_BYTES: u64 = 320;
 /// `SB_EMIT_GROUND`: keep particles above `sb_ground`.
 pub const EMIT_GROUND: u32 = 1;
 /// `SB_EMIT_RESET`: this frame, every slot of the emitter starts empty.
 pub const EMIT_RESET: u32 = 2;
+/// `SB_EMIT_ACCEL`: the emitter has a constant acceleration.
+pub const EMIT_ACCEL: u32 = 4;
+/// `mode.w`: what a particle does at the ground (`GroundHit`).
+pub const HIT_KEEP: u32 = 0;
+/// See [`HIT_KEEP`].
+pub const HIT_SETTLE: u32 = 1;
+/// See [`HIT_KEEP`].
+pub const HIT_KILL: u32 = 2;
 /// The spawn window's open ends: starts before this and ends after this
 /// are not limited.
 pub const WINDOW_OPEN: f32 = 3.0e38;
@@ -35,7 +43,8 @@ pub struct GpuEmitter {
     pub recip: [f32; 4],
     /// Seed, slots in use, ring head, particles due this frame.
     pub spawn: [u32; 4],
-    /// Mode (0 looping, 1 simulated), fog kind, particles spawned so far, 0.
+    /// Mode (0 looping, 1 simulated), fog kind, particles spawned so far,
+    /// what a particle does at the ground (`HIT_*`).
     pub mode: [u32; 4],
     pub size: [f32; 4],
     pub size_at: [f32; 4],
@@ -46,6 +55,10 @@ pub struct GpuEmitter {
     pub color_inv: [f32; 4],
     /// Size keys, colour keys, flags (`EMIT_*`), 0.
     pub counts: [u32; 4],
+    /// Acceleration xyz (world space, m/s²), 0.
+    pub accel: [f32; 4],
+    /// Ground friction (1/s), 1 / fade seconds (0: no fade), 0, 0.
+    pub hit: [f32; 4],
 }
 const _: () = assert!(size_of::<GpuEmitter>() as u64 == EMITTER_BYTES);
 
@@ -120,7 +133,11 @@ impl GpuEmitter {
                 },
                 desc.kind,
                 0,
-                0,
+                match desc.ground_hit {
+                    GroundHit::Keep => HIT_KEEP,
+                    GroundHit::Settle { .. } => HIT_SETTLE,
+                    GroundHit::Kill => HIT_KILL,
+                },
             ],
             size,
             size_at,
@@ -131,13 +148,29 @@ impl GpuEmitter {
             counts: [
                 desc.size.0.len() as u32,
                 desc.color.0.len() as u32,
-                if desc.ground.is_some() {
+                (if desc.ground.is_some() {
                     EMIT_GROUND
                 } else {
                     0
-                },
+                }) | (if desc.acceleration != glam::Vec3::ZERO {
+                    EMIT_ACCEL
+                } else {
+                    0
+                }),
                 0,
             ],
+            accel: [
+                desc.acceleration.x,
+                desc.acceleration.y,
+                desc.acceleration.z,
+                0.0,
+            ],
+            hit: match desc.ground_hit {
+                GroundHit::Settle { friction, fade } => {
+                    [friction, fade.map_or(0.0, |f| 1.0 / f), 0.0, 0.0]
+                }
+                _ => [0.0; 4],
+            },
         }
     }
 
