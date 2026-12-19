@@ -116,7 +116,7 @@
 //!
 //! The drag law (`drag` per second towards the wind): velocity relaxes as
 //! `1 / (1 + drag t / 2)²`, which starts at the rate of `exp(-drag t)` and
-//! needs nothing but `+ - * /`, so the CPU mirror in [`reference`] and
+//! needs nothing but `+ - * /`, so the CPU mirror in [`mod@reference`] and
 //! every GPU produce the same bits, and any step size is stable. See
 //! `docs/continuous.md` for the determinism guarantees.
 use crate::base::{

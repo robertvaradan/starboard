@@ -544,13 +544,13 @@ fn shapes_and_cones_stay_inside_on_the_gpu() {
         d.seed = n as u32 * 977;
         ids.push(rig.add(program, d, *at));
     }
-    let mut seen = vec![(Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)); 4];
+    let mut seen = [(Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)); 4];
     for step in 0..40 {
         rig.step(10.0 + step as f32 * 0.0371, 0.0);
         for (n, id) in ids.iter().enumerate() {
             let range = rig.emitters.slots(*id).unwrap();
             let got = rig.states(range);
-            for slot in got.chunks_exact(24) {
+            for slot in got.as_chunks::<24>().0.iter() {
                 if slot[20] <= 0.0 {
                     continue;
                 }
@@ -595,7 +595,7 @@ fn shapes_and_cones_stay_inside_on_the_gpu() {
         for step in 0..30 {
             rig.step(5.0 + step as f32 * 0.0613, 0.0);
             let got = rig.states(rig.emitters.slots(id).unwrap());
-            for slot in got.chunks_exact(24) {
+            for slot in got.as_chunks::<24>().0.iter() {
                 let age = slot[20];
                 if age < 0.05 {
                     continue;
@@ -767,7 +767,9 @@ fn simulated_emitters_equal_the_cpu_mirror_bit_for_bit_across_pauses_and_resets(
     let range = rig.emitters.slots(id).unwrap();
     assert!(
         rig.states(range)
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .all(|s| s[21] == 0.0 && s[19] == 0.0),
         "reset emptied every slot"
     );
@@ -812,7 +814,9 @@ fn removed_slots_are_reused_clean_and_budgets_run_out_cleanly() {
     }
     assert!(
         rig.states(range.clone())
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .any(|s| s[21] > 0.0)
     );
     // Removing gives the slots back at once; capacity errors leave nothing taken.
@@ -842,7 +846,9 @@ fn removed_slots_are_reused_clean_and_budgets_run_out_cleanly() {
     rig.step(10.0, 0.25);
     assert!(
         rig.states(range)
-            .chunks_exact(24)
+            .as_chunks::<24>()
+            .0
+            .iter()
             .all(|s| s[19] == 0.0 && s[21] == 0.0),
         "nothing of the previous owner shows"
     );
@@ -1116,7 +1122,7 @@ fn wind_and_ground_come_from_the_games_resources_through_the_hooks() {
             8,
             &format!("looping frame {k}"),
         ));
-        for s in got.chunks_exact(24) {
+        for s in got.as_chunks::<24>().0.iter() {
             if s[20] > 0.0 {
                 // Never under the ground plus the clearance.
                 assert!(s[13] >= 0.5 + s[12] * 0.25 + 0.25 - 1e-4, "{s:?}");
