@@ -47,6 +47,9 @@ struct OutputTarget {
     key: OutputKey,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// The view egui is given: `view`, or one in the format the output
+    /// asked for ([`Output::EguiAs`]).
+    egui_view: wgpu::TextureView,
     egui_id: Option<egui::TextureId>,
 }
 
@@ -152,6 +155,48 @@ fn texture_2d(
     })
 }
 
+/// The output texture, its default view and the view egui reads.
+fn make_output(
+    device: &wgpu::Device,
+    key: &OutputKey,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+    let egui_format = match key.output {
+        Output::EguiAs { view_format, .. } if view_format != key.format => Some(view_format),
+        _ => None,
+    };
+    let view_formats: &[wgpu::TextureFormat] = match &egui_format {
+        Some(format) => std::slice::from_ref(format),
+        None => &[],
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("starboard output"),
+        size: wgpu::Extent3d {
+            width: key.size[0],
+            height: key.size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: key.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats,
+    });
+    let view = texture.create_view(&Default::default());
+    let egui_view = match egui_format {
+        Some(format) => texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("starboard output for egui"),
+            format: Some(format),
+            ..Default::default()
+        }),
+        None => view.clone(),
+    };
+    (texture, view, egui_view)
+}
+
 fn make_targets(device: &wgpu::Device, key: TargetKey) -> Targets {
     let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
     let hdr = texture_2d(
@@ -212,6 +257,13 @@ fn validate_settings(settings: &ViewSettings) -> Result<()> {
         "{:?} is not a depth-only format",
         settings.depth_format
     );
+    if let Output::EguiAs { view_format, .. } = settings.output {
+        ensure!(
+            view_format.remove_srgb_suffix() == settings.output_format.remove_srgb_suffix(),
+            "The egui view format {view_format:?} must be {:?} with or without the sRGB curve",
+            settings.output_format
+        );
+    }
     ensure!(
         settings.size.scale > 0.0 && settings.size.scale.is_finite(),
         "View scale {} is not a positive number",
@@ -343,33 +395,24 @@ impl ViewState {
         }
         let key = self.output_key(device);
         if key != self.output.key {
-            let texture = texture_2d(
-                device,
-                "starboard output",
-                key.size,
-                key.format,
-                1,
-                wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-            );
-            let view = texture.create_view(&Default::default());
-            match (key.output, self.output.egui_id) {
-                (Output::Egui { filter }, Some(id)) => {
-                    egui.update_egui_texture_from_wgpu_texture(device, &view, filter, id)
+            let (texture, view, egui_view) = make_output(device, &key);
+            match (key.output.egui_filter(), self.output.egui_id) {
+                (Some(filter), Some(id)) => {
+                    egui.update_egui_texture_from_wgpu_texture(device, &egui_view, filter, id)
                 }
-                (Output::Egui { filter }, None) => {
-                    self.output.egui_id = Some(egui.register_native_texture(device, &view, filter));
+                (Some(filter), None) => {
+                    self.output.egui_id =
+                        Some(egui.register_native_texture(device, &egui_view, filter));
                 }
-                (Output::Texture, Some(id)) => {
+                (None, Some(id)) => {
                     egui.free_texture(&id);
                     self.output.egui_id = None;
                 }
-                (Output::Texture, None) => {}
+                (None, None) => {}
             }
             self.output.texture = texture;
             self.output.view = view;
+            self.output.egui_view = egui_view;
             self.output.key = key;
             self.post.dirty = true;
         }
@@ -404,6 +447,9 @@ impl ViewState {
         let output_size = self.output.key.size;
         let output_format = self.settings.output_format;
         let count = self.post.steps.len();
+        // The view the next step reads; it stays the same until a step that
+        // is not in place makes the next one.
+        let mut input = self.targets.hdr_view.clone();
         for (i, step) in self.post.steps.iter_mut().enumerate() {
             let last = i + 1 == count;
             let in_place = step.in_place();
@@ -419,6 +465,7 @@ impl ViewState {
                 },
                 output_size: if last && !in_place { output_size } else { size },
                 samples: self.settings.samples,
+                input: &input,
             };
             if in_place {
                 step.resize(&setup)?;
@@ -441,12 +488,13 @@ impl ViewState {
                 );
             }
             step.resize(&setup)?;
+            let (out_format, out_size) = (setup.output_format, setup.output_size);
             let mid = (!last).then(|| {
                 let texture = texture_2d(
                     device,
                     "starboard post",
-                    setup.output_size,
-                    setup.output_format,
+                    out_size,
+                    out_format,
                     1,
                     wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING
@@ -458,12 +506,15 @@ impl ViewState {
             self.post.plan.push(PostPlan {
                 in_place,
                 input_size: size,
-                output_format: setup.output_format,
-                output_size: setup.output_size,
+                output_format: out_format,
+                output_size: out_size,
                 mid,
             });
-            format = setup.output_format;
-            size = setup.output_size;
+            if let Some(mid) = self.post.plan.last().and_then(|plan| plan.mid.as_ref()) {
+                input = mid.view.clone();
+            }
+            format = out_format;
+            size = out_size;
         }
         let ends_in_output = self.post.plan.last().is_some_and(|plan| !plan.in_place);
         if !ends_in_output {
@@ -543,22 +594,11 @@ impl Renderer {
             format: settings.output_format,
             output: settings.output,
         };
-        let texture = texture_2d(
-            device,
-            "starboard output",
-            shown,
-            settings.output_format,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-        );
-        let view = texture.create_view(&Default::default());
-        let egui_id = match settings.output {
-            Output::Egui { filter } => Some(egui.register_native_texture(device, &view, filter)),
-            Output::Texture => None,
-        };
+        let (texture, view, egui_view) = make_output(device, &output_key);
+        let egui_id = settings
+            .output
+            .egui_filter()
+            .map(|filter| egui.register_native_texture(device, &egui_view, filter));
         let mut state = ViewState {
             slots,
             shown,
@@ -580,6 +620,7 @@ impl Renderer {
                 key: output_key,
                 texture,
                 view,
+                egui_view,
                 egui_id,
             },
             features: Vec::new(),
@@ -870,6 +911,13 @@ impl Renderer {
             self.output_size(view),
             path,
         )
+    }
+
+    /// The view egui reads for an [`Output::Egui`] or [`Output::EguiAs`]
+    /// view: the one registered under [`Self::texture_id`].
+    pub fn egui_view(&self, view: ViewId) -> Option<&wgpu::TextureView> {
+        let state = self.state(view);
+        state.output.egui_id.map(|_| &state.output.egui_view)
     }
 
     /// The finished picture as a view, for binding.

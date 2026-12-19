@@ -98,8 +98,35 @@ pub enum Output {
     /// Registered with egui as a native texture, drawn with `filter`; see
     /// [`Renderer::texture_id`].
     Egui { filter: wgpu::FilterMode },
+    /// [`Output::Egui`], but egui is given a view of the output texture in
+    /// `view_format` instead of in the output format. The pair must be the
+    /// same format with and without the sRGB curve (`Rgba8UnormSrgb` and
+    /// `Rgba8Unorm`, or the `Bgra8` pair); anything else fails when the
+    /// view is made or its settings change.
+    ///
+    /// The use is a picture whose bytes egui should read as they are: with
+    /// output `Rgba8UnormSrgb` and `view_format: Rgba8Unorm`, post steps write
+    /// through the sRGB curve (hardware encodes) and egui, which expects
+    /// display values, reads those bytes without decoding them again. The
+    /// output texture is made with `view_format` among its `view_formats`;
+    /// WebGPU allows exactly this pair of formats there. (Downlevel GL
+    /// without `DownlevelFlags::VIEW_FORMATS` does not.)
+    EguiAs {
+        filter: wgpu::FilterMode,
+        view_format: wgpu::TextureFormat,
+    },
     /// A sampleable texture for the game, such as a screen in the world.
     Texture,
+}
+
+impl Output {
+    /// The filter egui draws the view with, for the egui outputs.
+    pub fn egui_filter(&self) -> Option<wgpu::FilterMode> {
+        match *self {
+            Output::Egui { filter } | Output::EguiAs { filter, .. } => Some(filter),
+            Output::Texture => None,
+        }
+    }
 }
 
 /// Chosen by the game when it creates a view; nothing is picked for it.

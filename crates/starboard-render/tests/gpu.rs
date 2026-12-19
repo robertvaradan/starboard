@@ -892,6 +892,179 @@ mod post_chain {
         );
     }
 
+    /// Builds everything, bind group included, in `resize` from
+    /// `setup.input`, and at encode never looks at `ctx.input`. In place, it
+    /// draws onto the view it was given at setup instead of `ctx.output`.
+    struct Early {
+        factor: f32,
+        in_place: bool,
+        pipeline: Option<wgpu::RenderPipeline>,
+        group: Option<wgpu::BindGroup>,
+        target: Option<wgpu::TextureView>,
+        resizes: Arc<Mutex<u32>>,
+    }
+    impl Early {
+        fn new(factor: f32, in_place: bool, resizes: &Arc<Mutex<u32>>) -> Self {
+            Self {
+                factor,
+                in_place,
+                pipeline: None,
+                group: None,
+                target: None,
+                resizes: resizes.clone(),
+            }
+        }
+    }
+    impl PostStep for Early {
+        fn in_place(&self) -> bool {
+            self.in_place
+        }
+        fn resize(&mut self, setup: &PostSetup<'_>) -> Result<()> {
+            *self.resizes.lock().unwrap() += 1;
+            let body = if self.in_place {
+                "return vec4<f32>(0.25, 0.0, 0.0, 0.0);".to_string()
+            } else {
+                format!(
+                    "return textureLoad(src, vec2<i32>(at.xy), 0) * {:?};",
+                    self.factor
+                )
+            };
+            let source = format!(
+                "@group(0) @binding(0) var src: texture_2d<f32>;{VERTEX}\n\
+                 @fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {{ {body} }}"
+            );
+            let module = setup
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("early"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            let pipeline = setup
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("early"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: setup.output_format,
+                            blend: self.in_place.then_some(wgpu::BlendState {
+                                color: add,
+                                alpha: add,
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview: None,
+                    cache: None,
+                });
+            // The point: the input view is at hand now.
+            self.group = (!self.in_place).then(|| {
+                setup.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(setup.input),
+                    }],
+                })
+            });
+            self.target = self.in_place.then(|| setup.input.clone());
+            self.pipeline = Some(pipeline);
+            Ok(())
+        }
+        fn encode(&mut self, ctx: &mut PostCtx<'_>) -> Result<()> {
+            let view = self.target.as_ref().unwrap_or(ctx.output);
+            let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("early"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: if self.in_place {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(self.pipeline.as_ref().unwrap());
+            if let Some(group) = &self.group {
+                pass.set_bind_group(0, group, &[]);
+            }
+            pass.draw(0..3, 0..1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn steps_may_build_bind_groups_on_the_input_given_at_setup() {
+        let mut gpu = gpu_or_skip!();
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+        let view = renderer
+            .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+            .unwrap();
+        renderer.set_shown_size(view, [4, 4]);
+        let resizes = Arc::new(Mutex::new(0));
+        let step = |factor: f32, in_place: bool| -> Box<dyn PostStep> {
+            Box::new(Early::new(factor, in_place, &resizes))
+        };
+        let clear = [0.25, 0.0, 0.0, 1.0];
+        // One step.
+        renderer.set_post(view, vec![step(2.0, false)]);
+        render_one(&mut gpu, &mut renderer, view, clear).unwrap();
+        assert_eq!(centre(&gpu, &renderer, view), [0.5, 0.0, 0.0, 2.0]);
+        // Two steps: the second's input is the first's target.
+        renderer.set_post(view, vec![step(2.0, false), step(2.0, false)]);
+        render_one(&mut gpu, &mut renderer, view, clear).unwrap();
+        assert_eq!(centre(&gpu, &renderer, view), [1.0, 0.0, 0.0, 4.0]);
+        // An in-place step alone, drawing on the view it was given at setup.
+        renderer.set_post(view, vec![step(1.0, true)]);
+        render_one(&mut gpu, &mut renderer, view, clear).unwrap();
+        assert_eq!(centre(&gpu, &renderer, view), [0.5, 0.0, 0.0, 1.0]);
+        // In place, then one reading what it left; then one reading that,
+        // in place again.
+        renderer.set_post(
+            view,
+            vec![step(1.0, true), step(2.0, false), step(1.0, true)],
+        );
+        render_one(&mut gpu, &mut renderer, view, clear).unwrap();
+        // 0.25 +0.25 = 0.5, doubled to 1.0, +0.25 = 1.25 (alpha 1, 2, 2).
+        assert_eq!(centre(&gpu, &renderer, view), [1.25, 0.0, 0.0, 2.0]);
+        // New targets mean fresh setups: still right after a resize, with
+        // every step told again.
+        let before = *resizes.lock().unwrap();
+        renderer.set_shown_size(view, [6, 6]);
+        render_one(&mut gpu, &mut renderer, view, clear).unwrap();
+        assert_eq!(*resizes.lock().unwrap(), before + 3);
+        assert_eq!(centre(&gpu, &renderer, view), [1.25, 0.0, 0.0, 2.0]);
+        // And no resize without a reason.
+        render_one(&mut gpu, &mut renderer, view, clear).unwrap();
+        assert_eq!(*resizes.lock().unwrap(), before + 3);
+    }
+
     #[test]
     fn an_in_place_step_draws_onto_the_picture() {
         let mut gpu = gpu_or_skip!();
@@ -933,7 +1106,6 @@ mod post_chain {
 #[cfg(feature = "post")]
 mod composite {
     use super::*;
-    use starboard_render::post::PostSetup;
     use starboard_render::post::composite::{Composite, CompositeSettings, Glow};
 
     fn aces(x: f32) -> f32 {
@@ -967,16 +1139,7 @@ mod composite {
             )
             .unwrap();
         renderer.set_shown_size(view, [16, 16]);
-        let setup = PostSetup {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            input_format: wgpu::TextureFormat::Rgba16Float,
-            input_size: [16, 16],
-            output_format,
-            output_size: [16, 16],
-            samples: 1,
-        };
-        let step = Composite::new(&setup, settings).unwrap();
+        let step = Composite::for_device(&gpu.device, settings).unwrap();
         renderer.set_post(view, vec![Box::new(step)]);
         renderer
             .render(&input(1), &[frame(view, scene)], &mut gpu.egui)
@@ -1083,21 +1246,12 @@ mod composite {
             )),
             0,
         );
-        let setup = PostSetup {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            input_format: wgpu::TextureFormat::Rgba16Float,
-            input_size: [16, 16],
-            output_format: wgpu::TextureFormat::Rgba8Unorm,
-            output_size: [16, 16],
-            samples: 1,
-        };
         let glow = Glow {
             levels: 2,
             weights: vec![0.5, 0.5],
         };
-        let step = Composite::new(
-            &setup,
+        let step = Composite::for_device(
+            &gpu.device,
             CompositeSettings {
                 glow: Some(glow),
                 ..Default::default()
@@ -1128,15 +1282,6 @@ mod composite {
             eprintln!("skipped: no GPU adapter on this machine");
             return;
         };
-        let setup = PostSetup {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            input_format: wgpu::TextureFormat::Rgba16Float,
-            input_size: [16, 16],
-            output_format: wgpu::TextureFormat::Rgba8Unorm,
-            output_size: [16, 16],
-            samples: 1,
-        };
         for glow in [
             Glow {
                 levels: 5,
@@ -1151,7 +1296,7 @@ mod composite {
                 glow: Some(glow),
                 ..Default::default()
             };
-            assert!(Composite::new(&setup, settings).is_err());
+            assert!(Composite::for_device(&gpu.device, settings).is_err());
         }
     }
 }
@@ -1352,4 +1497,159 @@ fn a_feature_reads_the_views_game_slots_from_its_context() {
         &compose(&slots, &Hooks::default(), &[Module::Noise], "")
     );
     assert!(composed.contains("@binding(18) var<uniform> b: Env;"));
+}
+
+/// Draws `view` into a 1x1 Rgba8Unorm target and returns its bytes: what a
+/// shader sampling it gets, times 255.
+fn sample_bytes(gpu: &Gpu, view: &wgpu::TextureView) -> [u8; 4] {
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let source = format!(
+        "@group(0) @binding(0) var src: texture_2d<f32>;{VERTEX}\n\
+         @fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {{ return textureLoad(src, vec2<i32>(0, 0), 0); }}"
+    );
+    let module = gpu
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+    let pipeline = gpu
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
+        }],
+    });
+    let target_view = target.create_view(&Default::default());
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    read_raw(gpu, &target)[..4].try_into().unwrap()
+}
+
+#[test]
+fn egui_reads_the_output_in_the_format_the_view_asked_for() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let srgb_output = |output| ViewSettings {
+        hdr_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        output_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        output,
+        ..Default::default()
+    };
+    let filter = wgpu::FilterMode::Nearest;
+    let plain = renderer
+        .create_view(
+            srgb_output(Output::Egui { filter }),
+            GameSlots::default(),
+            &mut gpu.egui,
+        )
+        .unwrap();
+    let raw = renderer
+        .create_view(
+            srgb_output(Output::EguiAs {
+                filter,
+                view_format: wgpu::TextureFormat::Rgba8Unorm,
+            }),
+            GameSlots::default(),
+            &mut gpu.egui,
+        )
+        .unwrap();
+    for view in [plain, raw] {
+        renderer.set_shown_size(view, [2, 2]);
+        // 0.5 in linear light is stored as byte 188 in an sRGB texture.
+        render_one(&mut gpu, &mut renderer, view, [0.5, 0.5, 0.5, 1.0]).unwrap();
+        assert!(renderer.texture_id(view).is_some());
+    }
+    assert_ne!(renderer.texture_id(plain), renderer.texture_id(raw));
+    // The default: egui's view decodes the curve, as before (0.5 -> 128).
+    let decoded = sample_bytes(&gpu, renderer.egui_view(plain).unwrap());
+    assert!(decoded[0].abs_diff(128) <= 1, "{decoded:?}");
+    // The asked-for format: the raw bytes (188), nothing decoded twice.
+    let bytes = sample_bytes(&gpu, renderer.egui_view(raw).unwrap());
+    assert!(bytes[0].abs_diff(188) <= 1, "{bytes:?}");
+    // The output texture itself is the same either way.
+    assert_eq!(renderer.capture_rgba8(raw).unwrap()[0], bytes[0]);
+    // It survives a resize with the same id, still raw.
+    let id = renderer.texture_id(raw);
+    renderer.set_shown_size(raw, [3, 3]);
+    render_one(&mut gpu, &mut renderer, raw, [0.5, 0.5, 0.5, 1.0]).unwrap();
+    assert_eq!(renderer.texture_id(raw), id);
+    let bytes = sample_bytes(&gpu, renderer.egui_view(raw).unwrap());
+    assert!(bytes[0].abs_diff(188) <= 1, "{bytes:?}");
+    // A format that is not the output's pair is refused.
+    let wrong = renderer.create_view(
+        srgb_output(Output::EguiAs {
+            filter,
+            view_format: wgpu::TextureFormat::Rgba16Float,
+        }),
+        GameSlots::default(),
+        &mut gpu.egui,
+    );
+    assert!(wrong.is_err());
+    // Texture outputs have no egui view.
+    let texture = renderer
+        .create_view(
+            srgb_output(Output::Texture),
+            GameSlots::default(),
+            &mut gpu.egui,
+        )
+        .unwrap();
+    assert!(renderer.egui_view(texture).is_none());
 }

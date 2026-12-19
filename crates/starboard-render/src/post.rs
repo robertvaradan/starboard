@@ -22,6 +22,14 @@ pub struct PostSetup<'a> {
     pub output_size: [u32; 2],
     /// The view's sample count, for steps that draw into the scene depth.
     pub samples: u32,
+    /// The view of the picture this step reads (and, for an in-place step,
+    /// draws onto), with [`Self::input_format`] and [`Self::input_size`]. It
+    /// is the very view the step's `PostCtx::input` is at every `encode`
+    /// until the next `resize`, so a step may build bind groups on it here.
+    /// The chain gives every step a fresh setup, and calls `resize`, when
+    /// the view's targets are remade (resize, new settings) and when the
+    /// chain is replaced; nothing else changes a step's input.
+    pub input: &'a wgpu::TextureView,
 }
 
 pub struct PostCtx<'a> {

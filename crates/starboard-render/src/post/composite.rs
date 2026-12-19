@@ -80,6 +80,12 @@ impl Composite {
     /// Checks the settings and makes what does not depend on size; the
     /// targets and pipelines follow at `resize`, which the post chain calls.
     pub fn new(setup: &PostSetup<'_>, settings: CompositeSettings) -> Result<Self> {
+        Self::for_device(setup.device, settings)
+    }
+
+    /// [`Self::new`] from just the device, for when no [`PostSetup`] exists
+    /// yet (the chain makes the real ones).
+    pub fn for_device(device: &wgpu::Device, settings: CompositeSettings) -> Result<Self> {
         if let Some(glow) = &settings.glow {
             ensure!(
                 (1..=4).contains(&glow.levels),
@@ -93,7 +99,7 @@ impl Composite {
                 glow.weights.len()
             );
         }
-        let sampler = setup.device.create_sampler(&wgpu::SamplerDescriptor {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("starboard composite"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
