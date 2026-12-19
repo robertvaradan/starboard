@@ -627,3 +627,94 @@ fn simulated_particles_keep_their_place_when_the_emitter_moves() {
         assert!(sim.states[l][20] > before[20], "but it aged");
     }
 }
+
+// ----- States that must not change when a feature is off -----
+
+/// FNV-1a over the bits of the numbers fed to it.
+struct Hash(u64);
+impl Hash {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn floats(&mut self, values: &[f32]) {
+        for v in values {
+            for b in v.to_bits().to_le_bytes() {
+                self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+}
+
+/// Every looping and simulated state of a fixed set of descriptions, hashed.
+/// The descriptions use no ground, no gravity and at most four keys, so the
+/// numbers pinned here are the layer's as first shipped: later options must
+/// leave them alone when they are off.
+fn pinned_states_hash() -> u64 {
+    let mut hash = Hash::new();
+    let hooks = World {
+        wind: &|p, t| Vec3::new(1.0 + p.y * 0.1, 0.0, (t * 3.0).fract()),
+        ground: &|_| NO_GROUND_FOR_TEST,
+    };
+    for (n, shape) in [
+        Shape::Point,
+        Shape::Disc { radius: 2.0 },
+        Shape::Box {
+            half_extents: Vec3::new(1.0, 2.0, 0.5),
+        },
+        Shape::Line { length: 3.0 },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut d = desc(shape);
+        d.spread = 0.2 * n as f32;
+        d.drag = [0.0, 0.5, 1.5, 0.0][n];
+        let e = gpu(&d);
+        for t in [0.0f32, 0.37, 2.25, 7.7, 100.0, 0.37] {
+            let frame = looping_frame(&hooks, t);
+            for l in 0..d.slots_in_use() {
+                hash.floats(&r::loop_state(&e, &frame, l));
+            }
+        }
+        let mut sim_desc = d.clone();
+        sim_desc.mode = Mode::Simulated;
+        sim_desc.budget = 40;
+        let (mut ring, mut counter, mut sim) =
+            (Ring::new(40), SpawnCounter::default(), r::SimSlots::new(40));
+        let mut time = 0.0f32;
+        for k in 0..30 {
+            let dt = 0.1;
+            time += dt;
+            let due = counter.due(
+                &sim_desc.rate,
+                f64::from(time - dt),
+                f64::from(time),
+                (-3.0e38, 3.0e38),
+            );
+            let e = gpu(&sim_desc).with_frame(ring.take(due), k == 0);
+            let frame = r::Frame {
+                transform: Mat4::from_translation(Vec3::Y),
+                time,
+                dt,
+                slots: 40,
+                emitter_index: 1,
+                world: &hooks,
+            };
+            sim.step(&e, &frame);
+        }
+        for (state, motion) in sim.states.iter().zip(&sim.motion) {
+            hash.floats(state);
+            hash.floats(&motion[..4]);
+        }
+    }
+    hash.0
+}
+
+#[test]
+fn states_with_every_later_option_off_are_the_ones_first_shipped() {
+    assert_eq!(
+        pinned_states_hash(),
+        13_834_374_822_109_014_256,
+        "update the pin only on purpose"
+    );
+}
