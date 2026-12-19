@@ -57,9 +57,11 @@ The game chooses every setting:
 **Stages** (see `view.rs` for the full frame):
 1. `Shadow` and `Compute`: the feature encodes its own passes.
 2. Scene pass A: `Background`, `Opaque`, `Sky`, then `Transparent`.
-3. Only when a feature asked for a scene copy this frame: A resolves into the copy (with one sample, the colour is copied into it), then pass B carries on from A (colour and depth loaded) and runs `Refract`, then `Transparent`.
+3. Only when a feature asked for a scene copy (`PrepareCtx::request_scene_copy`) and/or the scene depth (`PrepareCtx::request_scene_depth`) this frame: A resolves into the colour copy (with one sample, the colour is copied into it), the depth attachment is copied whole into the depth copy, then pass B carries on from A (colour and depth loaded) and runs `Refract`, then `Transparent`. Both requests share the one split. The textures are made on the first request, kept across frames and remade with the targets, so a view nobody asks anything of pays for nothing.
 4. `Resolved`: encode on the resolved HDR picture.
 5. The post chain.
+
+**Scene depth in pass B** (soft particles, depth fades): `DrawCtx::scene_depth` is `Some` in `Refract` and `Transparent` on frames where a feature called `request_scene_depth`, and `None` otherwise and in pass A. It is a copy, in the view's depth convention (cleared value means nothing drawn), so pass B can read it while it depth-tests against the live depth. The depth format must be `Depth32Float` or `Depth16Unorm`; `store_depth` does not matter. A shader declares it as `texture_depth_2d` with one sample and `texture_depth_multisampled_2d` with more (`ViewCtx::scene_depth_wgsl_type()`, `DrawCtx::scene_depth_multisampled()`), reads it with `textureLoad` (no filtering sampler), and the bind group layout entry comes from `ViewCtx::scene_depth_layout_entry(binding, visibility)`. `Renderer::has_scene_depth(view)` tells whether the texture exists.
 
 A `RenderFeature` can `prepare`, `encode` and `draw`, and is told when the view is resized. Draw contexts expose formats, sample count, depth convention and group 0, so game pipelines match the view; `PipelineCache` keys a feature's pipelines by those settings, so two views that differ get one each.
 

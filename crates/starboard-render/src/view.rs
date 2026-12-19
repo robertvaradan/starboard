@@ -10,17 +10,22 @@
 //! may be skipped there.
 //!
 //! A frame of one view, in order:
-//! 1. `prepare` on every feature (uploads; may ask for a scene copy).
+//! 1. `prepare` on every feature (uploads; may ask for a scene copy and/or
+//!    the scene depth).
 //! 2. [`Stage::Shadow`], then [`Stage::Compute`]: `encode` only, own passes.
 //! 3. Scene pass A, into the HDR target (multisampled when `samples > 1`,
 //!    resolved in the pass; samples are discarded):
 //!    [`Stage::Background`], [`Stage::Opaque`], [`Stage::Sky`], and
 //!    [`Stage::Transparent`] when no scene copy was asked for.
-//! 4. Only when a feature asked for a scene copy this frame: A resolves into
+//! 4. Only when a feature asked for a scene copy
+//!    ([`PrepareCtx::request_scene_copy`]) and/or the scene depth
+//!    ([`PrepareCtx::request_scene_depth`]) this frame: A resolves into
 //!    [`ViewTargets::scene_copy`] (with one sample, the colour is copied
-//!    into it), then scene pass B (colour and depth loaded, so it carries
-//!    on from A): [`Stage::Refract`], then [`Stage::Transparent`]. The copy
-//!    texture is made on the first request; multisampled colour and depth
+//!    into it) and the depth attachment is copied whole into
+//!    [`DrawCtx::scene_depth`]'s texture, then scene pass B (colour and depth
+//!    loaded, so it carries on from A): [`Stage::Refract`], then
+//!    [`Stage::Transparent`]. Both requests share one split. The copy
+//!    textures are made on the first request; multisampled colour and depth
 //!    are stored only on frames that split, so an unused copy costs nothing.
 //! 5. [`Stage::Resolved`]: `encode` only, on the resolved HDR texture.
 //! 6. The view's post chain into its output (an empty chain copies the HDR
@@ -272,6 +277,36 @@ impl ViewCtx<'_> {
         crate::wgsl::compose(self.game_slots, hooks, modules, game)
     }
 
+    /// The bind group layout entry for the scene depth
+    /// ([`DrawCtx::scene_depth`]) at `binding`: depth sample type, 2D,
+    /// multisampled when the view is.
+    pub fn scene_depth_layout_entry(
+        &self,
+        binding: u32,
+        visibility: wgpu::ShaderStages,
+    ) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: self.settings.samples > 1,
+            },
+            count: None,
+        }
+    }
+
+    /// The WGSL type of the scene depth: `texture_depth_2d`, or
+    /// `texture_depth_multisampled_2d` when the view has several samples.
+    pub fn scene_depth_wgsl_type(&self) -> &'static str {
+        if self.settings.samples > 1 {
+            "texture_depth_multisampled_2d"
+        } else {
+            "texture_depth_2d"
+        }
+    }
+
     /// What pipelines for this view must match; see [`crate::pipeline`].
     pub fn pipeline_key(&self) -> crate::pipeline::PipelineKey {
         crate::pipeline::PipelineKey::new(self.settings)
@@ -281,11 +316,24 @@ impl ViewCtx<'_> {
 pub struct PrepareCtx<'a> {
     pub view: ViewCtx<'a>,
     pub(crate) scene_copy: &'a mut bool,
+    pub(crate) scene_depth: &'a mut bool,
 }
 impl PrepareCtx<'_> {
     /// Split the scene into passes A and B this frame (see the module docs).
     pub fn request_scene_copy(&mut self) {
         *self.scene_copy = true;
+    }
+
+    /// Split the scene into passes A and B this frame, like
+    /// [`Self::request_scene_copy`], and hand pass B the depth pass A wrote
+    /// as [`DrawCtx::scene_depth`] ([`Stage::Refract`] and
+    /// [`Stage::Transparent`]): soft particles, depth fades. A frame in
+    /// which nobody asks makes no texture, no copy and no split; the texture
+    /// is made on the first request, kept, and remade with the targets.
+    /// Needs a `Depth32Float` or `Depth16Unorm` view (`render` fails
+    /// otherwise). Both requests in one frame share one split.
+    pub fn request_scene_depth(&mut self) {
+        *self.scene_depth = true;
     }
 }
 
@@ -301,6 +349,9 @@ pub struct ViewTargets<'a> {
     pub depth: &'a wgpu::TextureView,
     /// The scene as pass A left it, on frames that asked for a copy.
     pub scene_copy: Option<&'a wgpu::TextureView>,
+    /// The depth pass A left, on frames that asked for it with
+    /// [`PrepareCtx::request_scene_depth`]; see [`DrawCtx::scene_depth`].
+    pub scene_depth: Option<&'a wgpu::TextureView>,
 }
 
 pub struct EncodeCtx<'a> {
@@ -312,7 +363,31 @@ pub struct EncodeCtx<'a> {
 /// Drawing inside starboard's scene pass. Group 0 is already set.
 pub struct DrawCtx<'a> {
     pub view: ViewCtx<'a>,
+    /// The colour pass A left, in pass B on frames that called
+    /// [`PrepareCtx::request_scene_copy`]; `None` otherwise and in pass A.
     pub scene_copy: Option<&'a wgpu::TextureView>,
+    /// The depth pass A wrote, in pass B ([`Stage::Refract`] and
+    /// [`Stage::Transparent`]) on frames where a feature called
+    /// [`PrepareCtx::request_scene_depth`]; `None` otherwise and in pass A.
+    /// It is a copy: pass B's own depth attachment is separate, so reading
+    /// this while depth-testing against the live depth is fine. Values are in
+    /// the view's depth convention (`DepthConvention::clear` is "nothing
+    /// drawn": 0 reverse-Z, 1 standard).
+    ///
+    /// Declare it in a shader as `texture_depth_2d` with one sample and
+    /// `texture_depth_multisampled_2d` with more ([`ViewCtx::scene_depth_wgsl_type`]);
+    /// the layout entry is [`ViewCtx::scene_depth_layout_entry`]. Read it with
+    /// `textureLoad(depth, vec2<i32>(frag_coord.xy), 0)` (the last argument is
+    /// the sample index with several samples, the mip level with one); a
+    /// depth texture cannot be read through a filtering sampler.
+    pub scene_depth: Option<&'a wgpu::TextureView>,
+}
+impl DrawCtx<'_> {
+    /// Whether [`Self::scene_depth`] has several samples, so that the shader
+    /// must declare `texture_depth_multisampled_2d`.
+    pub fn scene_depth_multisampled(&self) -> bool {
+        self.view.settings.samples > 1
+    }
 }
 
 /// A game's rendering, registered on a view. Every method is optional.

@@ -33,6 +33,7 @@ struct Targets {
     hdr: wgpu::Texture,
     hdr_view: wgpu::TextureView,
     msaa: Option<(wgpu::Texture, wgpu::TextureView)>,
+    depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
 }
 
@@ -56,6 +57,24 @@ struct OutputTarget {
 struct SceneCopy {
     view: wgpu::TextureView,
     texture: wgpu::Texture,
+}
+
+/// The scene's depth as pass A left it, for pass B to sample.
+struct SceneDepth {
+    view: wgpu::TextureView,
+    texture: wgpu::Texture,
+}
+
+/// Which copies of pass A this frame's features asked for.
+#[derive(Clone, Copy, Default)]
+struct Split {
+    colour: bool,
+    depth: bool,
+}
+impl Split {
+    fn any(self) -> bool {
+        self.colour || self.depth
+    }
 }
 
 struct PostMid {
@@ -99,6 +118,7 @@ pub(crate) struct ViewState {
     pub(crate) fog_dirty: bool,
     targets: Targets,
     scene_copy: Option<SceneCopy>,
+    scene_depth: Option<SceneDepth>,
     output: OutputTarget,
     features: Vec<FeatureSlot>,
     post: PostChain,
@@ -223,10 +243,12 @@ fn make_targets(device: &wgpu::Device, key: TargetKey) -> Targets {
         let view = texture.create_view(&Default::default());
         (texture, view)
     });
+    // COPY_SRC lets a feature ask for the scene depth in pass B
+    // (`PrepareCtx::request_scene_depth`); it costs nothing otherwise.
     let depth_usage = if key.store_depth {
-        attach | wgpu::TextureUsages::TEXTURE_BINDING
+        attach | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC
     } else {
-        attach
+        attach | wgpu::TextureUsages::COPY_SRC
     };
     let depth = texture_2d(
         device,
@@ -242,6 +264,7 @@ fn make_targets(device: &wgpu::Device, key: TargetKey) -> Targets {
         hdr,
         hdr_view,
         msaa,
+        depth,
         depth_view,
     }
 }
@@ -340,7 +363,7 @@ impl ViewState {
         }
     }
 
-    fn view_targets(&self, split: bool) -> ViewTargets<'_> {
+    fn view_targets(&self, split: Split) -> ViewTargets<'_> {
         ViewTargets {
             hdr: &self.targets.hdr_view,
             hdr_texture: &self.targets.hdr,
@@ -349,8 +372,13 @@ impl ViewState {
             scene_copy: self
                 .scene_copy
                 .as_ref()
-                .filter(|_| split)
+                .filter(|_| split.colour)
                 .map(|copy| &copy.view),
+            scene_depth: self
+                .scene_depth
+                .as_ref()
+                .filter(|_| split.depth)
+                .map(|depth| &depth.view),
         }
     }
 
@@ -390,6 +418,7 @@ impl ViewState {
         if key != self.targets.key {
             self.targets = make_targets(device, key);
             self.scene_copy = None;
+            self.scene_depth = None;
             self.post.dirty = true;
             remade = true;
         }
@@ -434,6 +463,36 @@ impl ViewState {
             let view = texture.create_view(&Default::default());
             self.scene_copy = Some(SceneCopy { view, texture });
         }
+    }
+
+    fn ensure_scene_depth(&mut self, device: &wgpu::Device) -> Result<()> {
+        if self.scene_depth.is_none() {
+            let format = self.settings.depth_format;
+            ensure!(
+                matches!(
+                    format,
+                    wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth16Unorm
+                ),
+                "The scene depth can be copied only in Depth32Float or Depth16Unorm, not {format:?}"
+            );
+            let texture = texture_2d(
+                device,
+                "starboard scene depth",
+                self.targets.key.size,
+                format,
+                self.settings.samples,
+                // Multisampled textures must be render attachments too.
+                wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::DepthOnly,
+                ..Default::default()
+            });
+            self.scene_depth = Some(SceneDepth { view, texture });
+        }
+        Ok(())
     }
 
     /// Works out every step's formats and sizes, makes the targets between
@@ -616,6 +675,7 @@ impl Renderer {
             fog_dirty: true,
             targets,
             scene_copy: None,
+            scene_depth: None,
             output: OutputTarget {
                 key: output_key,
                 texture,
@@ -871,6 +931,13 @@ impl Renderer {
         &self.state(view).slots
     }
 
+    /// Whether the view holds a scene depth texture
+    /// ([`PrepareCtx::request_scene_depth`]): false until a feature first
+    /// asks, and again after the targets are remade. For memory diagnostics.
+    pub fn has_scene_depth(&self, view: ViewId) -> bool {
+        self.state(view).scene_depth.is_some()
+    }
+
     pub fn frame_layout(&self, view: ViewId) -> &wgpu::BindGroupLayout {
         &self.state(view).layout
     }
@@ -1017,21 +1084,24 @@ fn run_view(
         }
     }
     // 1. prepare
-    let mut want_copy = false;
+    let mut split = Split::default();
     {
         let ctx = state.view_ctx(device, queue, id);
         for slot in features.iter_mut() {
             let mut prepare = PrepareCtx {
                 view: ctx,
-                scene_copy: &mut want_copy,
+                scene_copy: &mut split.colour,
+                scene_depth: &mut split.depth,
             };
             slot.feature.prepare(&mut prepare)?;
         }
     }
-    if want_copy {
+    if split.colour {
         state.ensure_scene_copy(device);
     }
-    let split = want_copy;
+    if split.depth {
+        state.ensure_scene_depth(device)?;
+    }
     let state = &*state;
     // 2. own passes before the scene
     for stage in [Stage::Shadow, Stage::Compute] {
@@ -1078,7 +1148,7 @@ fn scene_passes(
     queue: &wgpu::Queue,
     state: &ViewState,
     frame: &ViewFrame,
-    split: bool,
+    split: Split,
     features: &[FeatureSlot],
     encoder: &mut wgpu::CommandEncoder,
 ) {
@@ -1086,10 +1156,12 @@ fn scene_passes(
     let settings = &state.settings;
     let msaa = targets.msaa.as_ref().map(|m| &m.1);
     let color_view = msaa.unwrap_or(&targets.hdr_view);
-    let copy = state.scene_copy.as_ref().filter(|_| split);
+    let copy = state.scene_copy.as_ref().filter(|_| split.colour);
+    let depth_copy = state.scene_depth.as_ref().filter(|_| split.depth);
     let ctx_a = DrawCtx {
         view: state.view_ctx(device, queue, frame.view),
         scene_copy: None,
+        scene_depth: None,
     };
     {
         // Pass A: into the samples when there are any, resolved in the pass.
@@ -1097,7 +1169,7 @@ fn scene_passes(
             Some(copy) => &copy.view,
             None => &targets.hdr_view,
         });
-        let keep_samples = split;
+        let keep_samples = split.any();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("starboard scene"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1117,7 +1189,7 @@ fn scene_passes(
                 view: &targets.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(DepthConvention::clear(settings.depth)),
-                    store: if split || settings.store_depth {
+                    store: if split.any() || settings.store_depth {
                         wgpu::StoreOp::Store
                     } else {
                         wgpu::StoreOp::Discard
@@ -1128,7 +1200,7 @@ fn scene_passes(
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        let stages_a: &[Stage] = if split {
+        let stages_a: &[Stage] = if split.any() {
             &[Stage::Background, Stage::Opaque, Stage::Sky]
         } else {
             &[
@@ -1140,23 +1212,37 @@ fn scene_passes(
         };
         draw_stages(features, stages_a, &mut pass, &ctx_a);
     }
-    let Some(copy) = copy else { return };
-    if msaa.is_none() {
+    if !split.any() {
+        return;
+    }
+    let size = wgpu::Extent3d {
+        width: targets.key.size[0],
+        height: targets.key.size[1],
+        depth_or_array_layers: 1,
+    };
+    if let Some(copy) = copy
+        && msaa.is_none()
+    {
         // One sample: the colour is in the HDR target, copy it aside.
         encoder.copy_texture_to_texture(
             targets.hdr.as_image_copy(),
             copy.texture.as_image_copy(),
-            wgpu::Extent3d {
-                width: targets.key.size[0],
-                height: targets.key.size[1],
-                depth_or_array_layers: 1,
-            },
+            size,
+        );
+    }
+    if let Some(depth_copy) = depth_copy {
+        // The whole depth subresource, samples included.
+        encoder.copy_texture_to_texture(
+            targets.depth.as_image_copy(),
+            depth_copy.texture.as_image_copy(),
+            size,
         );
     }
     // Pass B carries on from A.
     let ctx_b = DrawCtx {
         view: ctx_a.view,
-        scene_copy: Some(&copy.view),
+        scene_copy: copy.map(|copy| &copy.view),
+        scene_depth: depth_copy.map(|depth| &depth.view),
     };
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("starboard scene refract"),

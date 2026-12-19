@@ -1653,3 +1653,316 @@ fn egui_reads_the_output_in_the_format_the_view_asked_for() {
         .unwrap();
     assert!(renderer.egui_view(texture).is_none());
 }
+
+/// What a [`DepthProbe`] saw in its draw calls.
+#[derive(Default)]
+struct Seen {
+    /// `(stage, scene_depth.is_some(), scene_copy.is_some(), multisampled)`.
+    draws: Vec<(Stage, bool, bool, bool)>,
+}
+
+/// Scene depth tests. As a writer it draws over the view in pass A with
+/// depth writes on, at the clip depth `z`. As a reader (`stage` is Refract
+/// or Transparent) it writes the red channel only, with the depth it reads
+/// from `ctx.scene_depth` (sample 0); other channels are left as they were.
+struct DepthProbe {
+    stage: Stage,
+    /// Clip depth the writer draws at.
+    z: f32,
+    reads: bool,
+    wants_depth: bool,
+    wants_copy: bool,
+    seen: Arc<Mutex<Seen>>,
+    cache: PipelineCache<wgpu::RenderPipeline>,
+}
+impl DepthProbe {
+    fn writer(z: f32) -> Self {
+        Self {
+            stage: Stage::Opaque,
+            z,
+            reads: false,
+            wants_depth: false,
+            wants_copy: false,
+            seen: Arc::default(),
+            cache: PipelineCache::new(),
+        }
+    }
+    fn reader(stage: Stage) -> Self {
+        Self {
+            stage,
+            reads: true,
+            wants_depth: true,
+            ..Self::writer(0.0)
+        }
+    }
+}
+impl RenderFeature for DepthProbe {
+    fn prepare(&mut self, ctx: &mut PrepareCtx<'_>) -> Result<()> {
+        if self.wants_depth {
+            ctx.request_scene_depth();
+        }
+        if self.wants_copy {
+            ctx.request_scene_copy();
+        }
+        let view = ctx.view;
+        let (reads, z) = (self.reads, self.z);
+        self.cache.get_or_insert_with(&view, |key| {
+            let source = if reads {
+                format!(
+                    "@group(1) @binding(0) var depth: {};\n{VERTEX}\n\
+                     @fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {{ \
+                     return vec4<f32>(textureLoad(depth, vec2<i32>(at.xy), 0), 0.0, 0.0, 1.0); }}",
+                    view.scene_depth_wgsl_type()
+                )
+            } else {
+                format!(
+                    "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{ \
+                     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)); \
+                     return vec4<f32>(p * 2.0 - 1.0, {z:?}, 1.0); }}\n\
+                     @fragment fn fs() -> @location(0) vec4<f32> {{ return vec4<f32>(0.5, 0.25, 0.0, 1.0); }}"
+                )
+            };
+            let wgsl = compose(
+                &GameSlots::default(),
+                &Hooks::default(),
+                &[Module::Camera],
+                &source,
+            );
+            let module = view.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("depth probe"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            let depth_layout = reads.then(|| {
+                view.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: None,
+                        entries: &[view.scene_depth_layout_entry(0, wgpu::ShaderStages::FRAGMENT)],
+                    })
+            });
+            let mut layouts = vec![view.frame_layout];
+            layouts.extend(depth_layout.as_ref());
+            let layout = view
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &layouts,
+                    push_constant_ranges: &[],
+                });
+            let mut target = key.color_target(None);
+            if reads {
+                target.write_mask = wgpu::ColorWrites::RED;
+            }
+            view.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("depth probe"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(target)],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: Some(if reads {
+                        key.depth_stencil_always()
+                    } else {
+                        key.depth_stencil(true)
+                    }),
+                    multisample: key.multisample(),
+                    multiview: None,
+                    cache: None,
+                })
+        });
+        Ok(())
+    }
+    fn draw(&self, stage: Stage, pass: &mut wgpu::RenderPass<'_>, ctx: &DrawCtx<'_>) {
+        // Every call is noted, so a test can see where the depth is offered.
+        self.seen.lock().unwrap().draws.push((
+            stage,
+            ctx.scene_depth.is_some(),
+            ctx.scene_copy.is_some(),
+            ctx.scene_depth_multisampled(),
+        ));
+        if stage != self.stage {
+            return;
+        }
+        pass.set_pipeline(self.cache.get(&ctx.view).expect("prepared"));
+        if self.reads {
+            let layout = self.cache.get(&ctx.view).unwrap().get_bind_group_layout(1);
+            let group = ctx
+                .view
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            ctx.scene_depth.expect("pass B has the depth"),
+                        ),
+                    }],
+                });
+            pass.set_bind_group(1, &group, &[]);
+        }
+        pass.draw(0..3, 0..1);
+    }
+}
+
+fn depth_conventions() -> [DepthConvention; 2] {
+    [
+        DepthConvention::Standard {
+            near: 0.1,
+            far: 100.0,
+        },
+        DepthConvention::ReverseZInfinite { near: 0.1 },
+    ]
+}
+
+#[test]
+fn pass_b_reads_the_depth_pass_a_wrote() {
+    let mut gpu = gpu_or_skip!();
+    let supported = starboard_render::view::supported_samples(
+        &gpu.adapter,
+        &gpu.device,
+        &[
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Depth32Float,
+        ],
+    );
+    for samples in [1, 4].into_iter().filter(|s| supported.contains(s)) {
+        for depth in depth_conventions() {
+            // The depth alone, then together with the colour copy.
+            for with_copy in [false, true] {
+                let label = format!("{samples} samples, {depth:?}, copy {with_copy}");
+                let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+                let view = renderer
+                    .create_view(
+                        ViewSettings {
+                            depth,
+                            ..hdr_settings(samples)
+                        },
+                        GameSlots::default(),
+                        &mut gpu.egui,
+                    )
+                    .unwrap();
+                renderer.set_shown_size(view, [5, 3]);
+                renderer.add_feature(view, Box::new(DepthProbe::writer(0.25)), 0);
+                if with_copy {
+                    // Doubles the colour copy (0.5, 0.25, 0, 1) in pass B,
+                    // before the reader overwrites the red channel.
+                    let mut refract = Fullscreen::new(
+                        Stage::Refract,
+                        "textureLoad(scene, vec2<i32>(at.xy), 0) * 2.0",
+                    );
+                    refract.decls = "@group(1) @binding(0) var scene: texture_2d<f32>;\n".into();
+                    refract.reads_copy = true;
+                    refract.wants_copy = true;
+                    renderer.add_feature(view, Box::new(refract), 1);
+                }
+                let reader = DepthProbe::reader(Stage::Transparent);
+                let seen = reader.seen.clone();
+                renderer.add_feature(view, Box::new(reader), 2);
+                assert!(!renderer.has_scene_depth(view), "{label}");
+                render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+                assert!(renderer.has_scene_depth(view), "{label}");
+                // Every pixel: red is the depth pass A wrote.
+                let [w, h] = renderer.output_size(view);
+                assert_eq!([w, h], [5, 3], "{label}");
+                let want = if with_copy {
+                    [0.25, 0.5, 0.0, 2.0]
+                } else {
+                    [0.25, 0.25, 0.0, 1.0]
+                };
+                for (i, pixel) in read_f16(&gpu, renderer.output(view)).iter().enumerate() {
+                    assert_eq!(*pixel, want, "pixel {i}, {label}");
+                }
+                // Offered in pass B only, with the colour copy as asked.
+                let draws = seen.lock().unwrap().draws.clone();
+                assert_eq!(
+                    draws,
+                    [
+                        (Stage::Background, false, false, samples > 1),
+                        (Stage::Opaque, false, false, samples > 1),
+                        (Stage::Sky, false, false, samples > 1),
+                        (Stage::Refract, true, with_copy, samples > 1),
+                        (Stage::Transparent, true, with_copy, samples > 1),
+                    ],
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_depth_copy_follows_each_frame_and_a_resize() {
+    let mut gpu = gpu_or_skip!();
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+    let view = renderer
+        .create_view(hdr_settings(1), GameSlots::default(), &mut gpu.egui)
+        .unwrap();
+    renderer.set_shown_size(view, [4, 4]);
+    renderer.add_feature(view, Box::new(DepthProbe::writer(0.75)), 0);
+    renderer.add_feature(view, Box::new(DepthProbe::reader(Stage::Refract)), 1);
+    render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+    assert_eq!(centre(&gpu, &renderer, view)[0], 0.75);
+    // Kept across frames.
+    render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+    assert!(renderer.has_scene_depth(view));
+    assert_eq!(centre(&gpu, &renderer, view)[0], 0.75);
+    // Remade at the new size, and reads the whole of it.
+    renderer.set_shown_size(view, [7, 2]);
+    render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+    assert_eq!(renderer.output_size(view), [7, 2]);
+    for pixel in read_f16(&gpu, renderer.output(view)) {
+        assert_eq!(pixel[0], 0.75);
+    }
+}
+
+#[test]
+fn without_a_request_there_is_no_depth_texture_and_no_split() {
+    let mut gpu = gpu_or_skip!();
+    for store_depth in [false, true] {
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue);
+        let view = renderer
+            .create_view(
+                ViewSettings {
+                    store_depth,
+                    ..hdr_settings(1)
+                },
+                GameSlots::default(),
+                &mut gpu.egui,
+            )
+            .unwrap();
+        renderer.set_shown_size(view, [4, 4]);
+        renderer.add_feature(view, Box::new(DepthProbe::writer(0.25)), 0);
+        let mut idle = DepthProbe::reader(Stage::Transparent);
+        idle.wants_depth = false;
+        // A reader that was not given the depth would panic when drawing, so
+        // it only observes by drawing nothing at Transparent.
+        idle.stage = Stage::Sky;
+        idle.reads = false;
+        let seen = idle.seen.clone();
+        renderer.add_feature(view, Box::new(idle), 1);
+        render_one(&mut gpu, &mut renderer, view, [0.0; 4]).unwrap();
+        assert!(!renderer.has_scene_depth(view), "store_depth {store_depth}");
+        // One pass A, with Transparent in it, and nothing offered.
+        let draws = seen.lock().unwrap().draws.clone();
+        assert_eq!(
+            draws,
+            [
+                (Stage::Background, false, false, false),
+                (Stage::Opaque, false, false, false),
+                (Stage::Sky, false, false, false),
+                (Stage::Transparent, false, false, false),
+            ],
+            "store_depth {store_depth}"
+        );
+    }
+}
