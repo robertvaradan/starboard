@@ -23,7 +23,8 @@
 //! `region.start + j * slots ..`. Nothing is stored between frames: the
 //! states are recomputed from the ages, so a burst that moves in the pool
 //! simply writes elsewhere.
-use crate::base::{Particles, ProgramId, SbInstance};
+use crate::base::cpu::{Ask, Rank};
+use crate::base::{CpuBudget, Particles, ProgramId, SbInstance};
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Quat, Vec3};
 use std::ops::Range;
@@ -142,7 +143,14 @@ pub struct Bursts<K: Kind> {
     programs: Vec<(K, Vec<ProgramId>)>,
     /// A region of state slots per program, taken at the first upload.
     regions: Vec<(ProgramId, Range<u32>)>,
+    /// The CPU path's budget for every burst, and this pool's number among
+    /// the bursts that share one.
+    cpu_budget: CpuBudget,
+    pool: u32,
 }
+
+/// Numbers the pools.
+static POOLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 impl<K: Kind> Bursts<K> {
     /// A pool of at most `capacity` live bursts. With 0 every burst is
     /// dropped.
@@ -152,7 +160,16 @@ impl<K: Kind> Bursts<K> {
             live: Vec::new(),
             programs: Vec::new(),
             regions: Vec::new(),
+            cpu_budget: CpuBudget::default(),
+            pool: POOLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// The priority and scale of this pool's bursts in the CPU path's budget
+    /// (see [`CpuBudget`]); among themselves they are kept by
+    /// [`Kind::rank`]. Ignored on the GPU path.
+    pub fn set_cpu_budget(&mut self, budget: CpuBudget) {
+        self.cpu_budget = budget;
     }
 
     pub fn capacity(&self) -> usize {
@@ -284,6 +301,23 @@ impl<K: Kind> Bursts<K> {
         Ok(instances)
     }
 
+    /// What each of [`Self::instances_of`]'s instances asks of the CPU budget.
+    fn asks_of(&self, program: ProgramId) -> Result<Vec<Ask>> {
+        let mut asks = Vec::new();
+        for (index, burst) in self.live.iter().enumerate() {
+            if self.programs_of(burst.kind)?.contains(&program) {
+                asks.push(Ask {
+                    rank: Some(Rank {
+                        rank: burst.kind.rank(burst),
+                        burst: u64::from(self.pool) << 32 | index as u64,
+                    }),
+                    ..self.cpu_budget.into()
+                });
+            }
+        }
+        Ok(asks)
+    }
+
     /// Queues this frame's instances: for each program some live burst runs,
     /// in program order, one dispatch with the bursts running it in pool
     /// order. Takes each program's region of state slots from `particles`
@@ -319,7 +353,12 @@ impl<K: Kind> Bursts<K> {
                 }
             };
             let instances = self.instances_of(program, region.start, slots)?;
-            particles.queue_instances(queue, program, &instances)?;
+            if particles.is_cpu() {
+                let asks = self.asks_of(program)?;
+                particles.queue_budgeted(queue, program, &instances, Some(&asks))?;
+            } else {
+                particles.queue_instances(queue, program, &instances)?;
+            }
         }
         Ok(())
     }

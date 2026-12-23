@@ -170,6 +170,17 @@ impl WeightedBlend {
         encoder: &'e mut wgpu::CommandEncoder,
         depth: &wgpu::TextureView,
     ) -> wgpu::RenderPass<'e> {
+        self.begin(encoder, depth, [true; 2])
+    }
+
+    /// The accumulation pass with the targets named: WebGL2 cannot blend the
+    /// two differently in one pass, so there each has its own.
+    fn begin<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        targets: [bool; 2],
+    ) -> wgpu::RenderPass<'e> {
         fn attachment<'a>(
             single: &'a wgpu::TextureView,
             msaa: Option<&'a wgpu::TextureView>,
@@ -189,19 +200,39 @@ impl WeightedBlend {
                 },
             }
         }
+        // wgpu's GL backend numbers clears as if empty slots were not there, so
+        // the reveal, alone in slot 1, is cleared in slot 0 of its own pass.
+        let alone = !targets[0];
+        if alone {
+            let mut clear = attachment(&self.reveal, self.reveal_msaa.as_ref(), wgpu::Color::WHITE);
+            // The next pass loads it.
+            clear.ops.store = wgpu::StoreOp::Store;
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("weighted smoke reveal clear"),
+                color_attachments: &[Some(clear)],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("weighted smoke accumulation"),
             color_attachments: &[
-                Some(attachment(
-                    &self.accumulation,
-                    self.accumulation_msaa.as_ref(),
-                    wgpu::Color::TRANSPARENT,
-                )),
-                Some(attachment(
-                    &self.reveal,
-                    self.reveal_msaa.as_ref(),
-                    wgpu::Color::WHITE,
-                )),
+                targets[0].then(|| {
+                    attachment(
+                        &self.accumulation,
+                        self.accumulation_msaa.as_ref(),
+                        wgpu::Color::TRANSPARENT,
+                    )
+                }),
+                targets[1].then(|| {
+                    let mut reveal =
+                        attachment(&self.reveal, self.reveal_msaa.as_ref(), wgpu::Color::WHITE);
+                    if alone {
+                        reveal.ops.load = wgpu::LoadOp::Load;
+                    }
+                    reveal
+                }),
             ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -267,14 +298,14 @@ impl WeightedBlend {
 pub struct SmokeResolve {
     shared: Rc<RefCell<Shared>>,
     targets: Option<WeightedBlend>,
-    /// False without compute: there is never any smoke.
-    supported: bool,
+    /// False without float targets: there is no smoke to accumulate.
+    targets_float: bool,
 }
 impl SmokeResolve {
-    pub(crate) fn new(shared: Rc<RefCell<Shared>>, supported: bool) -> Self {
+    pub(crate) fn new(shared: Rc<RefCell<Shared>>, targets_float: bool) -> Self {
         Self {
             shared,
-            supported,
+            targets_float,
             targets: None,
         }
     }
@@ -284,7 +315,7 @@ impl PostStep for SmokeResolve {
         true
     }
     fn resize(&mut self, setup: &PostSetup<'_>) -> Result<()> {
-        if !self.supported {
+        if !self.targets_float {
             return Ok(());
         }
         self.targets = Some(WeightedBlend::new(
@@ -304,7 +335,10 @@ impl PostStep for SmokeResolve {
             .context("Smoke needs the scene depth: make the view with store_depth")?;
         // Soft smoke reads the stored depth, which this pass attaches
         // read-only: bound anew each frame, as the view may remake it.
-        self.shared.borrow_mut().bind_depth(ctx.device, depth, true);
+        let sampled = self.shared.borrow().smoke_depth();
+        self.shared
+            .borrow_mut()
+            .bind_depth(ctx.device, sampled.as_ref().unwrap_or(depth), true);
         let shared = self.shared.borrow();
         let frame_group = shared
             .frame_group
@@ -320,7 +354,12 @@ impl PostStep for SmokeResolve {
             targets.size(),
             ctx.input_size
         );
-        {
+        if shared.split_smoke {
+            for reveal in [false, true] {
+                let mut pass = targets.begin(ctx.encoder, depth, [!reveal, reveal]);
+                shared.draw_target(None, reveal, &mut pass, Some(frame_group));
+            }
+        } else {
             let mut pass = targets.begin_accumulation(ctx.encoder, depth);
             shared.draw(None, &mut pass, Some(frame_group));
         }

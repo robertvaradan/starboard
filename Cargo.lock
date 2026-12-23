@@ -2462,6 +2462,8 @@ dependencies = [
  "bytemuck",
  "eframe",
  "glam",
+ "log",
+ "naga",
  "pollster",
  "starboard",
  "starboard-render",

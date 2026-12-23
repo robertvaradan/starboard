@@ -20,6 +20,10 @@
 //! // bindings 4..: a program's or draw's own buffers (`ProgramOptions`).
 //! ```
 //!
+//! On the CPU path (`docs/cpu-path.md`) a draw has no storage buffers; it
+//! reads the same states through `sb_draw_state`, or `sb_load_particle(slot)`
+//! and `sb_load_instance(index)`, which exist on both paths.
+//!
 //! Dispatch: a program runs one invocation per slot of each instance it is
 //! given, `instances × Layout::slots()` in all. Invocation `i` handles
 //! instance `i / slots()` and local slot `i % slots()`, and writes state
@@ -84,6 +88,7 @@
 //! there are none). [`Particles::set_scene_depth`] remains as an override. A
 //! draw that does not opt in is unchanged, byte for byte.
 mod alloc;
+pub mod cpu;
 mod gpu;
 mod layout;
 mod prelude;
@@ -92,6 +97,7 @@ mod smoke;
 pub mod wgsl;
 
 pub use alloc::SlotAllocator;
+pub use cpu::{CpuBudget, CpuConfig, CpuHooks, CpuRecipe, CpuSlots, CpuStats, SbParticle};
 pub use gpu::{Config, Particles, SbInstance, ViewSetup};
 pub use layout::Layout;
 pub use prelude::{GpuViewAxes, Prelude, view_axes};

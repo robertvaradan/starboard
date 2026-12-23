@@ -22,7 +22,12 @@ pub(crate) struct Gpu {
 /// A device with the default (WebGPU) limits, a hardware adapter if there
 /// is one, else a software one.
 pub(crate) fn gpu() -> Option<Gpu> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    // Not GL: WGL instances made and dropped on several test threads at once
+    // can hang (the GL tests, in `cpu_tests`, take turns).
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..Default::default()
+    });
     for fallback in [false, true] {
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

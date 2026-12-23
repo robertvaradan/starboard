@@ -145,13 +145,16 @@
 //! needs nothing but `+ - * /`, so the CPU mirror in [`mod@reference`] and
 //! every GPU produce the same bits, and any step size is stable. See
 //! `docs/continuous.md` for the determinism guarantees.
+use crate::base::cpu::Ask;
 use crate::base::{
-    Blend, DrawRecipe, Layout, Mesh, Particles, ProgramBinding, ProgramId, ProgramOptions, Recipe,
+    Blend, CpuBudget, CpuRecipe, DrawRecipe, Layout, Mesh, Particles, ProgramBinding, ProgramId,
+    ProgramOptions, Recipe,
 };
 use anyhow::{Result, ensure};
 use glam::{Quat, Vec3};
 
 mod count;
+mod cpu;
 mod desc;
 mod gpu_emitter;
 pub mod reference;
@@ -181,6 +184,8 @@ pub struct Emitters {
     emitters: wgpu::Buffer,
     motion: wgpu::Buffer,
     table: Table,
+    /// The CPU path's emitters and motion; `None` on the GPU path.
+    cpu: Option<cpu::Shared>,
 }
 
 impl Emitters {
@@ -193,32 +198,45 @@ impl Emitters {
         let limits = device.limits();
         let emitter_bytes = u64::from(capacity) * EMITTER_BYTES;
         let motion_bytes = u64::from(particles.config().state_slots) * 32;
-        let supported = particles.supported();
+        let on_cpu = particles.is_cpu();
         for (what, bytes) in [("emitters", emitter_bytes), ("velocities", motion_bytes)] {
             ensure!(
-                !supported
-                    || bytes <= u64::from(limits.max_storage_buffer_binding_size)
-                        && bytes <= limits.max_buffer_size,
+                on_cpu
+                    || (bytes <= u64::from(limits.max_storage_buffer_binding_size)
+                        && bytes <= limits.max_buffer_size),
                 "The {what} take {bytes} bytes, past the device's storage buffer limit"
             );
         }
         let buffer = |label, size| {
-            let storage = if supported {
-                wgpu::BufferUsages::STORAGE
-            } else {
+            let storage = if on_cpu {
                 wgpu::BufferUsages::empty()
+            } else {
+                wgpu::BufferUsages::STORAGE
             };
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: if supported { size } else { 16 },
+                size,
                 usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         };
+        // The CPU path keeps the motion in memory and writes neither buffer:
+        // they only stand for this layer in its programs' bindings.
+        let emitters = buffer("sb_emitters", if on_cpu { 16 } else { emitter_bytes });
+        let motion = buffer("sb_motion", if on_cpu { 16 } else { motion_bytes });
+        let cpu = on_cpu.then(|| cpu::shared(particles.config().state_slots));
+        if let Some(data) = &cpu {
+            particles.add_standard_cpu_recipe(
+                emitters.clone(),
+                |name| wgsl::standard_recipe(name).wgsl,
+                cpu::standard_recipe(data),
+            );
+        }
         Ok(Self {
-            emitters: buffer("sb_emitters", emitter_bytes),
-            motion: buffer("sb_motion", motion_bytes),
+            emitters,
+            motion,
             table,
+            cpu,
         })
     }
 
@@ -280,6 +298,20 @@ impl Emitters {
             position,
             orientation,
         )
+    }
+
+    /// The CPU path's version of the standard recipe (`sb_continuous_update`),
+    /// for a game recipe's CPU version to call before it changes what it
+    /// wrote ([`Particles::set_cpu_recipe`]). `None` on the GPU path.
+    pub fn cpu_standard_recipe(&self) -> Option<CpuRecipe> {
+        self.cpu.as_ref().map(cpu::standard_recipe)
+    }
+
+    /// How `id` shares the CPU path's live-slot budget (see [`CpuBudget`]);
+    /// without one it has its program's. Ignored on the GPU path. False when
+    /// `id` is not a live emitter.
+    pub fn set_cpu_budget(&mut self, id: EmitterId, budget: CpuBudget) -> bool {
+        self.table.set_cpu_budget(id, budget)
     }
 
     /// Gives the emitter's slots back at once; its particles vanish. False
@@ -377,17 +409,23 @@ impl Emitters {
         if frame.emitters.is_empty() {
             return Ok(());
         }
-        if particles.supported() {
-            queue.write_buffer(&self.emitters, 0, bytemuck::cast_slice(&frame.emitters));
+        match &self.cpu {
+            Some(data) => data.borrow_mut().set_emitters(&frame.emitters),
+            None => queue.write_buffer(&self.emitters, 0, bytemuck::cast_slice(&frame.emitters)),
         }
-        for (program, instances) in &frame.batches {
-            particles.queue_instances(queue, *program, instances)?;
+        for ((program, instances), budgets) in frame.batches.iter().zip(&frame.budgets) {
+            let default = particles.program_cpu_budget(*program);
+            let asks: Vec<Ask> = budgets
+                .iter()
+                .map(|b| b.unwrap_or(default).into())
+                .collect();
+            particles.queue_budgeted(queue, *program, instances, Some(&asks))?;
         }
         self.table.commit(&frame);
         Ok(())
     }
 
-    /// `sb_emitters`, for tests and captures.
+    /// `sb_emitters`, for tests and captures. Not written on the CPU path.
     pub fn emitter_buffer(&self) -> &wgpu::Buffer {
         &self.emitters
     }

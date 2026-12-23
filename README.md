@@ -28,7 +28,7 @@ review.
 | Crate | What it holds |
 | --- | --- |
 | `starboard-render` | views (several per frame, each with its own formats, depth convention, sample count and size cap), stages a game's features draw in, group 0 with game slots, WGSL composing with replaceable `sb_fog`/`sb_light`/`sb_sky` hooks, post chains, camera maths and culling; features `shadows` (cached and live depth views), `fog` (opt-in standard fog), `post` (glow and filmic) and `sky` |
-| `starboard-particles` | GPU particles on top: a base (states, slot layouts, recipes, draws, weighted blended smoke), `oneshot` age-driven bursts and `continuous` emitters |
+| `starboard-particles` | GPU particles on top: a base (states, slot layouts, recipes, draws, weighted blended smoke), `oneshot` age-driven bursts and `continuous` emitters; simulates on the CPU where there is no compute ([how](crates/starboard-particles/docs/cpu-path.md)) |
 
 ## Use
 
@@ -151,9 +151,10 @@ Works on GL (see the crate docs of `starboard-render` for the details):
 
 Doesn't work, or differs:
 
-- **Particles** (`starboard-particles`): off. They accept the same calls, make
-  no compute pipeline or storage buffer and draw nothing;
-  `Particles::supported` says so and `SmokeResolve` passes the picture on.
+- **Particles** (`starboard-particles`): simulated on the CPU and drawn from
+  data textures, with a per-frame slot budget. A game adds a CPU version of
+  each compute recipe it wrote; see
+  [the CPU path](crates/starboard-particles/docs/cpu-path.md).
 - **GPU timer**: off; `set_gpu_timer` returns false and `view_gpu_ms` is None.
 - **Compute in games**: no compute pipelines or storage buffers. Starboard
   takes `COMPUTE` off the visibility of group-0 game slots (and leaves out a

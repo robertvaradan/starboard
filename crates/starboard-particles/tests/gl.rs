@@ -1,7 +1,7 @@
 //! On wgpu's GL backend with WebGL2's limits (no compute, no storage
-//! buffers), particles must take their setup and frames without making a
-//! compute pipeline or storage buffer, and without an error. Skips where the
-//! machine has no GL adapter.
+//! buffers), particles must run on the CPU and take their setup and frames,
+//! soft draws and smoke included, without an error. Skips where the machine
+//! has no GL adapter.
 #![cfg(all(
     not(target_arch = "wasm32"),
     feature = "continuous",
@@ -10,7 +10,7 @@
 
 use eframe::egui_wgpu;
 use starboard_particles::base::{
-    Blend, Config, ParticleHooks, ParticleSlots, Particles, SbInstance, ViewSetup,
+    Blend, Config, ParticleHooks, ParticleSlots, Particles, SbInstance, Soft, ViewSetup,
 };
 use starboard_particles::continuous::{EmitterDesc, Emitters, billboard};
 use starboard_render::wgsl::Hooks;
@@ -34,7 +34,7 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
 }
 
 #[test]
-fn particles_and_smoke_do_nothing_without_compute() {
+fn particles_and_smoke_run_on_the_cpu_without_compute() {
     let Some((device, queue)) = gpu() else {
         eprintln!("skipped: no GL adapter on this machine");
         return;
@@ -70,11 +70,12 @@ fn particles_and_smoke_do_nothing_without_compute() {
         ParticleHooks::default(),
     )
     .unwrap();
-    assert!(!particles.supported());
+    assert!(particles.supported() && particles.is_cpu());
     let mut emitters = Emitters::new(&device, &particles, 16).unwrap();
     let program = emitters.add_program(&mut particles, "spark", 32).unwrap();
     for (name, blend) in [("glow", Blend::Additive), ("smoke", Blend::Smoke)] {
-        let (draw, mesh) = billboard(&device, name, blend, Stage::Transparent, false, 32);
+        let (mut draw, mesh) = billboard(&device, name, blend, Stage::Transparent, false, 32);
+        draw.soft = Some(Soft { fade: 0.5 });
         particles.add_draw(program, draw, mesh).unwrap();
     }
     emitters
@@ -116,7 +117,9 @@ fn particles_and_smoke_do_nothing_without_compute() {
                 &mut egui,
             )
             .unwrap();
-        assert!(!renderer.feature_mut::<Particles>(id).unwrap().has_smoke());
+        let particles = renderer.feature_mut::<Particles>(id).unwrap();
+        assert!(particles.has_smoke());
+        assert!(particles.skipped_programs().is_empty());
     }
     assert!(pollster::block_on(device.pop_error_scope()).is_none());
 }

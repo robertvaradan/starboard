@@ -10,10 +10,6 @@
 //! composed for its view, so it sees group 0 (the frame and the view's game
 //! slots) and calls `sb_light` and `sb_fog(color, world, SB_PARTICLE)`.
 //!
-//! On WebGL2 (no compute or storage buffers) particles are off: every call is
-//! taken and checked as usual, nothing is created or drawn, and
-//! [`base::Particles::supported`] returns false.
-//!
 //! Bind groups of particle pipelines: 0 = the view's frame; 1 = particle
 //! states and instances (starboard's); 2 = the game's [`base::ParticleSlots`].
 //!
@@ -24,6 +20,11 @@
 //! a post step ([`base::SmokeResolve`]) that a game places before the
 //! composite in its chain. Layers: [`oneshot`] (feature `oneshot`) and
 //! `continuous` (feature `continuous`).
+//!
+//! Without compute shaders (WebGL2) particles simulate on the CPU and draw
+//! from data textures. The API and the draws' WGSL are the same; a game adds
+//! a CPU version of each compute recipe it wrote
+//! ([`base::Particles::set_cpu_recipe`]). See `docs/cpu-path.md`.
 /// The maths crate this API's vectors and matrices come from (glam 0.30, the
 /// same as `starboard_render::glam`). Use this re-export, or the same
 /// version, so a game's `Vec3` is the one these functions take.
@@ -31,5 +32,14 @@ pub use starboard_render::glam;
 pub mod base;
 #[cfg(feature = "continuous")]
 pub mod continuous;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "continuous",
+    feature = "oneshot"
+))]
+mod cpu_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "continuous"))]
+mod glsl_tests;
 #[cfg(feature = "oneshot")]
 pub mod oneshot;

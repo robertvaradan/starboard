@@ -52,6 +52,80 @@ pub const RENDER_BINDINGS: &str = "\
 @group(1) @binding(4) var<uniform> sb_view_axes: SbViewAxes;
 ";
 
+/// Group 1 of a draw on the CPU path: states and instances as data textures
+/// (WebGL2 has no storage buffers), read by functions with the names and
+/// meaning of the storage flavour's, and the camera basis. See
+/// `docs/cpu-path.md`.
+pub const DATA_BINDINGS: &str = "\
+@group(1) @binding(0) var sb_state_data: texture_2d<u32>;
+@group(1) @binding(1) var sb_instance_data: texture_2d<u32>;
+@group(1) @binding(4) var<uniform> sb_view_axes: SbViewAxes;
+fn sb_state_texel(slot: u32, k: u32) -> vec4<f32> {
+    let at = vec2<i32>(i32((slot % 256u) * 6u + k), i32(slot / 256u));
+    return bitcast<vec4<f32>>(textureLoad(sb_state_data, at, 0));
+}
+fn sb_load_particle(slot: u32) -> SbParticle {
+    var s: SbParticle;
+    s.transform = mat4x4<f32>(sb_state_texel(slot, 0u), sb_state_texel(slot, 1u),
+        sb_state_texel(slot, 2u), sb_state_texel(slot, 3u));
+    s.color = sb_state_texel(slot, 4u);
+    s.params = sb_state_texel(slot, 5u);
+    return s;
+}
+fn sb_instance_texel(index: u32, k: u32) -> vec4<u32> {
+    let at = vec2<i32>(i32((index % 128u) * 9u + k), i32(index / 128u));
+    return textureLoad(sb_instance_data, at, 0);
+}
+fn sb_load_instance(index: u32) -> SbInstance {
+    var i: SbInstance;
+    i.transform = mat4x4<f32>(bitcast<vec4<f32>>(sb_instance_texel(index, 0u)),
+        bitcast<vec4<f32>>(sb_instance_texel(index, 1u)),
+        bitcast<vec4<f32>>(sb_instance_texel(index, 2u)),
+        bitcast<vec4<f32>>(sb_instance_texel(index, 3u)));
+    i.time = bitcast<vec4<f32>>(sb_instance_texel(index, 4u));
+    i.motion = bitcast<vec4<f32>>(sb_instance_texel(index, 5u));
+    i.slots = sb_instance_texel(index, 6u);
+    i.params = array<vec4<f32>, 2>(bitcast<vec4<f32>>(sb_instance_texel(index, 7u)),
+        bitcast<vec4<f32>>(sb_instance_texel(index, 8u)));
+    return i;
+}
+";
+
+/// The same two loaders for the storage flavour, added only to a draw whose
+/// WGSL calls them: code that reads a slot or an instance by index through
+/// these, not `sb_particles` or `sb_instances`, runs on both paths.
+pub const STORAGE_LOADERS: &str = "\
+fn sb_load_particle(slot: u32) -> SbParticle { return sb_particles[slot]; }
+fn sb_load_instance(index: u32) -> SbInstance { return sb_instances[index]; }
+";
+
+/// The draw helpers of the CPU path: the same functions as
+/// [`draw_helpers`], over the data textures.
+pub fn data_draw_helpers(range: &Range<u32>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "const SB_DRAW_FIRST: u32 = {}u;", range.start);
+    let _ = writeln!(
+        out,
+        "const SB_DRAW_SLOTS: u32 = {}u;",
+        range.end - range.start
+    );
+    out.push_str(
+        "\
+fn sb_draw_instance(i: u32) -> SbInstance { return sb_load_instance(i / SB_DRAW_SLOTS); }
+fn sb_draw_local(i: u32) -> u32 { return i % SB_DRAW_SLOTS; }
+// False for a slot past the instance's own count (instances may use fewer slots than the layout).
+fn sb_draw_valid(i: u32) -> bool {
+    return SB_DRAW_FIRST + i % SB_DRAW_SLOTS < sb_instance_texel(i / SB_DRAW_SLOTS, 6u).y;
+}
+fn sb_draw_slot(i: u32) -> u32 {
+    return sb_instance_texel(i / SB_DRAW_SLOTS, 6u).x + SB_DRAW_FIRST + i % SB_DRAW_SLOTS;
+}
+fn sb_draw_state(i: u32) -> SbParticle { return sb_load_particle(sb_draw_slot(i)); }
+",
+    );
+    out
+}
+
 /// Constants every particle shader sees.
 pub const CONSTANTS: &str = "\
 const SB_GRAVITY: f32 = 9.8;
@@ -313,6 +387,42 @@ pub fn compose_draw_for(
     program_slots: u32,
     samples: u32,
 ) -> Result<String> {
+    compose_draw_flavour(
+        Flavour::Storage,
+        prelude,
+        slots,
+        hooks,
+        options,
+        draw,
+        program_slots,
+        samples,
+    )
+}
+
+/// Where a draw reads its states and instances from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flavour {
+    /// Storage buffers (WebGPU).
+    Storage,
+    /// Data textures (the CPU path; WebGL2).
+    Data,
+    /// [`Flavour::Data`] where the scene depth comes as a float texture:
+    /// naga cannot write a `textureLoad` of a depth texture as GLSL.
+    DataFloatDepth,
+}
+
+/// [`compose_draw_for`] in either flavour.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_draw_flavour(
+    flavour: Flavour,
+    prelude: &str,
+    slots: &ParticleSlots,
+    hooks: &ParticleHooks,
+    options: &ProgramOptions,
+    draw: &DrawRecipe,
+    program_slots: u32,
+    samples: u32,
+) -> Result<String> {
     ensure!(
         draw.range.start < draw.range.end && draw.range.end <= program_slots,
         "Draw `{}` covers slots {:?}, outside the program's {program_slots}",
@@ -320,8 +430,22 @@ pub fn compose_draw_for(
         draw.range
     );
     let mut out = String::from(prelude);
-    body(&mut out, RENDER_BINDINGS, options, slots, hooks, false);
-    out.push_str(&draw_helpers(&draw.range));
+    let bindings = match flavour {
+        Flavour::Storage => RENDER_BINDINGS,
+        Flavour::Data | Flavour::DataFloatDepth => DATA_BINDINGS,
+    };
+    body(&mut out, bindings, options, slots, hooks, false);
+    match flavour {
+        Flavour::Storage => {
+            out.push_str(&draw_helpers(&draw.range));
+            if draw.wgsl.contains("sb_load_") {
+                out.push_str(STORAGE_LOADERS);
+            }
+        }
+        Flavour::Data | Flavour::DataFloatDepth => {
+            out.push_str(&data_draw_helpers(&draw.range));
+        }
+    }
     if let Some(soft) = draw.soft {
         ensure!(
             draw.blend != super::Blend::Opaque,
@@ -334,7 +458,11 @@ pub fn compose_draw_for(
             draw.name,
             soft.fade
         );
-        out.push_str(&soft_helpers(soft.fade, samples > 1));
+        if flavour == Flavour::DataFloatDepth {
+            out.push_str(&float_depth_soft_helpers(soft.fade));
+        } else {
+            out.push_str(&soft_helpers(soft.fade, samples > 1));
+        }
     }
     out.push_str(&draw.wgsl);
     if !draw.wgsl.ends_with('\n') {
@@ -380,6 +508,20 @@ fn sb_soft(position: vec4<f32>) -> f32 {
 ",
     );
     out
+}
+
+/// [`soft_helpers`] reading a single-sample scene depth held in a float
+/// texture (how the core hands it out on GL).
+pub fn float_depth_soft_helpers(fade: f32) -> String {
+    soft_helpers(fade, false)
+        .replace(
+            "var sb_scene_depth: texture_depth_2d;",
+            "var sb_scene_depth: texture_2d<f32>;",
+        )
+        .replace(
+            "vec2<i32>(position.xy), 0);",
+            "vec2<i32>(position.xy), 0).x;",
+        )
 }
 
 /// The window constants and helpers a draw's WGSL may use.

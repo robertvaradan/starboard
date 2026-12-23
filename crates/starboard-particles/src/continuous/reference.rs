@@ -176,7 +176,7 @@ pub fn size_over_life(e: &GpuEmitter, life: f32) -> f32 {
 
 /// `sb_color_over_life`.
 pub fn color_over_life(e: &GpuEmitter, life: f32) -> Vec4 {
-    let c: Vec<Vec4> = e.color.iter().map(|c| Vec4::from_array(*c)).collect();
+    let c: [Vec4; 8] = e.color.map(Vec4::from_array);
     let n = e.counts[1] as usize;
     if life <= e.color_at[0] || n < 2 {
         return c[0];
@@ -375,102 +375,116 @@ impl SimSlots {
     /// spawn (head, due, spawned) and the reset flag.
     pub fn step(&mut self, e: &GpuEmitter, frame: &Frame) {
         for local in 0..self.states.len() as u32 {
-            self.update(e, frame, local);
+            let slot = local as usize;
+            sim_update(
+                e,
+                frame,
+                local,
+                &mut self.states[slot],
+                &mut self.motion[slot],
+            );
         }
     }
+}
 
-    fn update(&mut self, e: &GpuEmitter, frame: &Frame, local: u32) {
-        let slot = local as usize;
-        let n = frame.slots;
-        let (dt, t) = (frame.dt, frame.time);
-        let (mut age, mut rate) = (0.0f32, 0.0f32);
-        let (mut p, mut v, mut g) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
-        let mut landed = -1.0f32;
-        let mut serial = 0u32;
-        if e.counts[2] & EMIT_RESET == 0 {
-            let s = &self.states[slot];
-            age = s[20];
-            rate = s[21];
-            p = Vec3::new(s[12], s[13], s[14]);
-            let m = self.motion[slot];
-            v = Vec3::new(m[0], m[1], m[2]);
-            serial = m[3].to_bits();
-            g = Vec3::new(m[4], m[5], m[6]);
-            landed = m[7];
+/// `sb_sim_update` for one slot: `state` and `motion` are the slot's, as the
+/// last frame left them.
+pub fn sim_update(
+    e: &GpuEmitter,
+    frame: &Frame,
+    local: u32,
+    state: &mut State,
+    motion: &mut [f32; 8],
+) {
+    let n = frame.slots;
+    let (dt, t) = (frame.dt, frame.time);
+    let (mut age, mut rate) = (0.0f32, 0.0f32);
+    let (mut p, mut v, mut g) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+    let mut landed = -1.0f32;
+    let mut serial = 0u32;
+    if e.counts[2] & EMIT_RESET == 0 {
+        let s = &*state;
+        age = s[20];
+        rate = s[21];
+        p = Vec3::new(s[12], s[13], s[14]);
+        let m = *motion;
+        v = Vec3::new(m[0], m[1], m[2]);
+        serial = m[3].to_bits();
+        g = Vec3::new(m[4], m[5], m[6]);
+        landed = m[7];
+    }
+    let mut step = dt;
+    let due = e.spawn[3];
+    let distance = (local + n - e.spawn[2]) % n;
+    if distance < due {
+        let j = distance + n * ((due - 1 - distance) / n);
+        serial = e.mode[2].wrapping_add(j);
+        let key = sim_key(e, serial);
+        rate = particle_rate(e, key);
+        step = dt * (1.0 - (j as f32 + rng(key, STREAM_TIME)) * e.recip[2]);
+        p = snap_to_ground(
+            transform(&frame.transform, spawn_point(e, key), 1.0),
+            e,
+            frame.world,
+        );
+        v = transform(&frame.transform, spawn_velocity(e, key), 0.0);
+        g = Vec3::ZERO;
+        landed = -1.0;
+        age = 0.0;
+    }
+    if rate <= 0.0 {
+        *state = HIDDEN;
+        return;
+    }
+    if step > 0.0 {
+        let mut w = Vec3::ZERO;
+        if e.life[2] > 0.0 {
+            w = (frame.world.wind)(p, t - step);
         }
-        let mut step = dt;
-        let due = e.spawn[3];
-        let distance = (local + n - e.spawn[2]) % n;
-        if distance < due {
-            let j = distance + n * ((due - 1 - distance) / n);
-            serial = e.mode[2].wrapping_add(j);
-            let key = sim_key(e, serial);
-            rate = particle_rate(e, key);
-            step = dt * (1.0 - (j as f32 + rng(key, STREAM_TIME)) * e.recip[2]);
-            p = snap_to_ground(
-                transform(&frame.transform, spawn_point(e, key), 1.0),
-                e,
-                frame.world,
-            );
-            v = transform(&frame.transform, spawn_velocity(e, key), 0.0);
-            g = Vec3::ZERO;
-            landed = -1.0;
-            age = 0.0;
+        let mut moved = drag_move(p, v, w, e.life[2], step);
+        v = drag_velocity(v, w, e.life[2], step);
+        let a = Vec3::from_slice(&e.accel[..3]);
+        if e.counts[2] & EMIT_ACCEL != 0 {
+            moved += accel_move(g, a, step);
+            g += a * step;
         }
-        if rate <= 0.0 {
-            self.states[slot] = HIDDEN;
-            return;
-        }
-        if step > 0.0 {
-            let mut w = Vec3::ZERO;
-            if e.life[2] > 0.0 {
-                w = (frame.world.wind)(p, t - step);
-            }
-            let mut moved = drag_move(p, v, w, e.life[2], step);
-            v = drag_velocity(v, w, e.life[2], step);
-            let a = Vec3::from_slice(&e.accel[..3]);
-            if e.counts[2] & EMIT_ACCEL != 0 {
-                moved += accel_move(g, a, step);
-                g += a * step;
-            }
-            age += step;
-            p = moved;
-            if e.mode[3] == HIT_KEEP {
-                p = clear_ground(moved, e, frame.world);
-            } else {
-                let floor = ground_floor(moved, e, frame.world);
-                if moved.y <= floor {
-                    if e.mode[3] == HIT_KILL {
-                        self.states[slot] = HIDDEN;
-                        return;
-                    }
-                    p.y = floor;
-                    if v.y + g.y < 0.0 {
-                        v.y = 0.0;
-                        g.y = 0.0;
-                    }
-                    let k = (1.0 - e.hit[0] * step).max(0.0);
-                    v = Vec3::new(v.x * k, v.y, v.z * k);
-                    g = Vec3::new(g.x * k, g.y, g.z * k);
-                    if landed < 0.0 {
-                        landed = age;
-                    }
+        age += step;
+        p = moved;
+        if e.mode[3] == HIT_KEEP {
+            p = clear_ground(moved, e, frame.world);
+        } else {
+            let floor = ground_floor(moved, e, frame.world);
+            if moved.y <= floor {
+                if e.mode[3] == HIT_KILL {
+                    *state = HIDDEN;
+                    return;
+                }
+                p.y = floor;
+                if v.y + g.y < 0.0 {
+                    v.y = 0.0;
+                    g.y = 0.0;
+                }
+                let k = (1.0 - e.hit[0] * step).max(0.0);
+                v = Vec3::new(v.x * k, v.y, v.z * k);
+                g = Vec3::new(g.x * k, g.y, g.z * k);
+                if landed < 0.0 {
+                    landed = age;
                 }
             }
         }
-        if age * rate >= 1.0 {
-            self.states[slot] = HIDDEN;
+    }
+    if age * rate >= 1.0 {
+        *state = HIDDEN;
+        return;
+    }
+    let mut fade = 1.0;
+    if landed >= 0.0 && e.hit[1] > 0.0 {
+        fade = 1.0 - (age - landed) * e.hit[1];
+        if fade <= 0.0 {
+            *state = HIDDEN;
             return;
         }
-        let mut fade = 1.0;
-        if landed >= 0.0 && e.hit[1] > 0.0 {
-            fade = 1.0 - (age - landed) * e.hit[1];
-            if fade <= 0.0 {
-                self.states[slot] = HIDDEN;
-                return;
-            }
-        }
-        self.states[slot] = write_faded(e, frame.emitter_index, p, age, rate, fade);
-        self.motion[slot] = [v.x, v.y, v.z, f32::from_bits(serial), g.x, g.y, g.z, landed];
     }
+    *state = write_faded(e, frame.emitter_index, p, age, rate, fade);
+    *motion = [v.x, v.y, v.z, f32::from_bits(serial), g.x, g.y, g.z, landed];
 }

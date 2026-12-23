@@ -4,7 +4,7 @@
 use super::count::{Ring, SpawnCounter};
 use super::desc::{EmitterDesc, Mode, Rate};
 use super::gpu_emitter::GpuEmitter;
-use crate::base::{Particles, ProgramId, SbInstance, SlotAllocator};
+use crate::base::{CpuBudget, Particles, ProgramId, SbInstance, SlotAllocator};
 use anyhow::{Result, bail, ensure};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::BTreeMap;
@@ -63,6 +63,8 @@ pub(crate) struct Entry {
     pub pending_dt: f32,
     /// Empty every slot at the next frame.
     pub reset: bool,
+    /// The CPU path's budget; `None` is the program's.
+    pub budget: Option<CpuBudget>,
 }
 
 /// One frame's worth of writes, made without touching the table (so a
@@ -72,6 +74,8 @@ pub(crate) struct FrameData {
     pub emitters: Vec<GpuEmitter>,
     /// One batch of instances per program, in program order.
     pub batches: Vec<(ProgramId, Vec<SbInstance>)>,
+    /// Each batch's instances' CPU budgets.
+    pub budgets: Vec<Vec<Option<CpuBudget>>>,
     rings: Vec<(usize, Ring)>,
 }
 
@@ -181,6 +185,7 @@ impl Table {
             counter: SpawnCounter::default(),
             pending_due: 0,
             pending_dt: 0.0,
+            budget: None,
         });
         Ok(self.id_of(index))
     }
@@ -244,6 +249,12 @@ impl Table {
         Ok(())
     }
 
+    pub fn set_cpu_budget(&mut self, id: EmitterId, budget: CpuBudget) -> bool {
+        self.get_mut(id)
+            .map(|entry| entry.budget = Some(budget))
+            .is_some()
+    }
+
     pub fn set_placement(&mut self, id: EmitterId, position: Vec3, orientation: Quat) {
         let valid =
             position.is_finite() && orientation.is_finite() && orientation.length_squared() > 0.0;
@@ -285,7 +296,8 @@ impl Table {
             .rposition(Option::is_some)
             .map_or(0, |last| last + 1);
         let mut emitters = vec![GpuEmitter::default(); end];
-        let mut batches: BTreeMap<ProgramId, Vec<SbInstance>> = BTreeMap::new();
+        type Batch = (Vec<SbInstance>, Vec<Option<CpuBudget>>);
+        let mut batches: BTreeMap<ProgramId, Batch> = BTreeMap::new();
         let mut rings = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
             let Some(entry) = entry else { continue };
@@ -298,7 +310,9 @@ impl Table {
                 rings.push((index, next));
             }
             emitters[index] = gpu;
-            batches.entry(entry.program).or_default().push(SbInstance {
+            let (instances, budgets) = batches.entry(entry.program).or_default();
+            budgets.push(entry.budget);
+            instances.push(SbInstance {
                 transform: Mat4::from_rotation_translation(entry.orientation, entry.position)
                     .to_cols_array_2d(),
                 time: [self.clock, entry.desc.kind as f32, 0.0, dt],
@@ -307,9 +321,14 @@ impl Table {
                 params: [[0.0; 4]; 2],
             });
         }
+        let (batches, budgets) = batches
+            .into_iter()
+            .map(|(program, (instances, budgets))| ((program, instances), budgets))
+            .unzip();
         FrameData {
             emitters,
-            batches: batches.into_iter().collect(),
+            batches,
+            budgets,
             rings,
         }
     }
