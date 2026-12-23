@@ -1,4 +1,6 @@
 //! The [`Renderer`]: owns the views and runs a frame (see [`crate::view`]).
+use crate::Capabilities;
+use crate::blit::{Blit, SCENE_DEPTH_GL};
 use crate::frame::{self, BINDING_FRAME, BINDING_LIGHTING, SbFrame, SbLighting};
 use crate::post::{PostCtx, PostSetup, PostStep};
 use crate::view::{
@@ -53,6 +55,16 @@ struct OutputTarget {
     /// there is an `egui_id`.
     egui_view: wgpu::TextureView,
     egui_id: Option<egui::TextureId>,
+    /// GL only: the alternate view is a second texture, drawn from
+    /// `texture` after the post chain.
+    alias: Option<Alias>,
+}
+
+/// GL cannot view a texture in the other sRGB format, so the bytes are
+/// copied into a second texture of that format.
+struct Alias {
+    blit: Blit,
+    group: wgpu::BindGroup,
 }
 
 struct SceneCopy {
@@ -103,6 +115,10 @@ struct PostChain {
 
 pub(crate) struct ViewState {
     settings: ViewSettings,
+    caps: Capabilities,
+    /// Game-slot bindings left out of the layout (visible only to compute,
+    /// on a device without it).
+    dropped: BTreeSet<u32>,
     slots: GameSlots,
     /// [`GameSlots::identity`], computed once.
     slots_identity: u64,
@@ -153,6 +169,9 @@ struct Timing {
 
 /// Owns the views; the game owns the device and queue (from eframe).
 pub struct Renderer {
+    caps: Capabilities,
+    /// GL only: the copy of the scene depth.
+    depth_copy: Option<Blit>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     views: Vec<Option<ViewState>>,
@@ -184,26 +203,34 @@ fn texture_2d(
     })
 }
 
-/// The output texture, its default view and the view egui reads.
+/// The output texture, its default view, the view egui reads and, on GL with
+/// an alternate format, the copy that fills the latter.
 fn make_output(
     device: &wgpu::Device,
     key: &OutputKey,
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+    gl: bool,
+) -> (
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    Option<Alias>,
+) {
     let egui_format = key
         .output
         .view_format()
         .filter(|&format| format != key.format);
     let view_formats: &[wgpu::TextureFormat] = match &egui_format {
-        Some(format) => std::slice::from_ref(format),
-        None => &[],
+        Some(format) if !gl => std::slice::from_ref(format),
+        _ => &[],
+    };
+    let size = wgpu::Extent3d {
+        width: key.size[0],
+        height: key.size[1],
+        depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("starboard output"),
-        size: wgpu::Extent3d {
-            width: key.size[0],
-            height: key.size[1],
-            depth_or_array_layers: 1,
-        },
+        size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -215,7 +242,22 @@ fn make_output(
         view_formats,
     });
     let view = texture.create_view(&Default::default());
+    let mut alias = None;
     let egui_view = match egui_format {
+        Some(format) if gl => {
+            let copy = texture_2d(
+                device,
+                "starboard output alias",
+                key.size,
+                format,
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let blit = Blit::color(device, format);
+            let group = blit.bind(device, &view);
+            alias = Some(Alias { blit, group });
+            copy.create_view(&Default::default())
+        }
         Some(format) => texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("starboard output for egui"),
             format: Some(format),
@@ -223,10 +265,10 @@ fn make_output(
         }),
         None => view.clone(),
     };
-    (texture, view, egui_view)
+    (texture, view, egui_view, alias)
 }
 
-fn make_targets(device: &wgpu::Device, key: TargetKey) -> Targets {
+fn make_targets(device: &wgpu::Device, key: TargetKey, gl: bool) -> Targets {
     let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
     let hdr = texture_2d(
         device,
@@ -253,8 +295,12 @@ fn make_targets(device: &wgpu::Device, key: TargetKey) -> Targets {
         (texture, view)
     });
     // COPY_SRC lets a feature ask for the scene depth in pass B
-    // (`PrepareCtx::request_scene_depth`); it costs nothing otherwise.
-    let depth_usage = if key.store_depth {
+    // (`PrepareCtx::request_scene_depth`); it costs nothing otherwise. GL
+    // copies depth by drawing from it instead, and has no multisampled
+    // textures, only multisampled attachments.
+    let depth_usage = if gl {
+        attach | wgpu::TextureUsages::TEXTURE_BINDING
+    } else if key.store_depth {
         attach | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC
     } else {
         attach | wgpu::TextureUsages::COPY_SRC
@@ -278,7 +324,13 @@ fn make_targets(device: &wgpu::Device, key: TargetKey) -> Targets {
     }
 }
 
-fn validate_settings(settings: &ViewSettings) -> Result<()> {
+fn validate_settings(settings: &ViewSettings, caps: &Capabilities) -> Result<()> {
+    ensure!(
+        caps.float_targets || !is_float_colour(settings.hdr_format),
+        "{:?} cannot be rendered to on this device (WebGL2 without EXT_color_buffer_float); \
+         see Renderer::capabilities().float_targets",
+        settings.hdr_format
+    );
     ensure!(
         matches!(settings.samples, 1 | 2 | 4 | 8),
         "Sample count {} is not 1, 2, 4 or 8",
@@ -302,6 +354,49 @@ fn validate_settings(settings: &ViewSettings) -> Result<()> {
         settings.size.scale
     );
     Ok(())
+}
+
+fn is_float_colour(format: wgpu::TextureFormat) -> bool {
+    use wgpu::TextureFormat::*;
+    matches!(
+        format,
+        R16Float | Rg16Float | Rgba16Float | R32Float | Rg32Float | Rgba32Float | Rg11b10Ufloat
+    )
+}
+
+/// The group-0 entries for a device: without compute, stages only compute
+/// has are taken off, and an entry left with no stage is left out. Returns
+/// the bindings left out.
+fn fit_entries(
+    entries: Vec<wgpu::BindGroupLayoutEntry>,
+    compute: bool,
+) -> (Vec<wgpu::BindGroupLayoutEntry>, BTreeSet<u32>) {
+    let mut dropped = BTreeSet::new();
+    if compute {
+        return (entries, dropped);
+    }
+    let kept = entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            entry.visibility.remove(wgpu::ShaderStages::COMPUTE);
+            if entry.visibility.is_empty() {
+                dropped.insert(entry.binding);
+                None
+            } else {
+                Some(entry)
+            }
+        })
+        .collect();
+    (kept, dropped)
+}
+
+/// The settings the view runs with: on GL one sample, whatever was asked
+/// for (see the crate docs).
+fn effective(mut settings: ViewSettings, caps: &Capabilities) -> ViewSettings {
+    if caps.is_gl() {
+        settings.samples = 1;
+    }
+    settings
 }
 
 fn validate_slots(slots: &GameSlots) -> Result<()> {
@@ -363,6 +458,7 @@ impl ViewState {
             queue,
             view: id,
             settings: &self.settings,
+            capabilities: &self.caps,
             size: self.targets.key.size,
             camera: &self.camera,
             input: &self.input,
@@ -412,7 +508,11 @@ impl ViewState {
             binding: frame::BINDING_FOG,
             resource: self.fog_buffer.as_entire_binding(),
         });
-        entries.extend_from_slice(game);
+        entries.extend(
+            game.iter()
+                .filter(|e| !self.dropped.contains(&e.binding))
+                .cloned(),
+        );
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("starboard frame"),
             layout: &self.layout,
@@ -426,7 +526,7 @@ impl ViewState {
         let mut remade = false;
         let key = self.target_key(device);
         if key != self.targets.key {
-            self.targets = make_targets(device, key);
+            self.targets = make_targets(device, key, self.caps.is_gl());
             self.scene_copy = None;
             self.scene_depth = None;
             self.scene_held = false;
@@ -435,7 +535,7 @@ impl ViewState {
         }
         let key = self.output_key(device);
         if key != self.output.key {
-            let (texture, view, egui_view) = make_output(device, &key);
+            let (texture, view, egui_view, alias) = make_output(device, &key, self.caps.is_gl());
             match (key.output.egui_filter(), self.output.egui_id) {
                 (Some(filter), Some(id)) => {
                     egui.update_egui_texture_from_wgpu_texture(device, &egui_view, filter, id)
@@ -453,6 +553,7 @@ impl ViewState {
             self.output.texture = texture;
             self.output.view = view;
             self.output.egui_view = egui_view;
+            self.output.alias = alias;
             self.output.key = key;
             self.post.dirty = true;
         }
@@ -486,19 +587,32 @@ impl ViewState {
                 ),
                 "The scene depth can be copied only in Depth32Float or Depth16Unorm, not {format:?}"
             );
+            let gl = self.caps.is_gl();
+            ensure!(
+                !gl || self.caps.float_targets,
+                "The scene depth on GL is an R32Float copy, which needs EXT_color_buffer_float"
+            );
             let texture = texture_2d(
                 device,
                 "starboard scene depth",
                 self.targets.key.size,
-                format,
+                if gl { SCENE_DEPTH_GL } else { format },
                 self.settings.samples,
                 // Multisampled textures must be render attachments too.
                 wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | if gl {
+                        wgpu::TextureUsages::empty()
+                    } else {
+                        wgpu::TextureUsages::COPY_DST
+                    },
             );
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                aspect: wgpu::TextureAspect::DepthOnly,
+                aspect: if gl {
+                    wgpu::TextureAspect::All
+                } else {
+                    wgpu::TextureAspect::DepthOnly
+                },
                 ..Default::default()
             });
             self.scene_depth = Some(SceneDepth { view, texture });
@@ -611,14 +725,35 @@ impl ViewState {
 }
 
 impl Renderer {
+    /// A renderer for `device`, with what [`Capabilities::from_limits`]
+    /// tells from it (exact in browsers).
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self::with_capabilities(device, queue, Capabilities::from_limits(device))
+    }
+
+    /// [`Self::new`] with capabilities the caller worked out, usually by
+    /// [`Capabilities::from_device`]: needed for a native GL device with
+    /// more than WebGL2's limits, and to try a fallback path.
+    pub fn with_capabilities(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        caps: Capabilities,
+    ) -> Self {
+        let depth_copy = caps.is_gl().then(|| Blit::scene_depth(device));
         Self {
+            caps,
+            depth_copy,
             device: device.clone(),
             queue: queue.clone(),
             views: Vec::new(),
             next_feature: 0,
             timing: None,
         }
+    }
+
+    /// What the device can do, and with it which paths this renderer takes.
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.caps
     }
 
     fn state(&self, view: ViewId) -> &ViewState {
@@ -644,11 +779,13 @@ impl Renderer {
         slots: GameSlots,
         egui: &mut egui_wgpu::Renderer,
     ) -> Result<ViewId> {
-        validate_settings(&settings)?;
+        validate_settings(&settings, &self.caps)?;
+        let settings = effective(settings, &self.caps);
         validate_slots(&slots)?;
         let device = &self.device;
         let mut entries = frame::starboard_entries();
         entries.extend(slots.entries.iter().cloned());
+        let (entries, dropped) = fit_entries(entries, self.caps.compute);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("starboard frame"),
             entries: &entries,
@@ -669,18 +806,20 @@ impl Renderer {
             samples: settings.samples,
             store_depth: settings.store_depth,
         };
-        let targets = make_targets(device, key);
+        let targets = make_targets(device, key, self.caps.is_gl());
         let output_key = OutputKey {
             size: shown,
             format: settings.output_format,
             output: settings.output,
         };
-        let (texture, view, egui_view) = make_output(device, &output_key);
+        let (texture, view, egui_view, alias) = make_output(device, &output_key, self.caps.is_gl());
         let egui_id = settings
             .output
             .egui_filter()
             .map(|filter| egui.register_native_texture(device, &egui_view, filter));
         let mut state = ViewState {
+            caps: self.caps,
+            dropped,
             slots_identity: slots.identity(),
             slots,
             shown,
@@ -707,6 +846,7 @@ impl Renderer {
                 view,
                 egui_view,
                 egui_id,
+                alias,
             },
             features: Vec::new(),
             post: PostChain {
@@ -762,9 +902,16 @@ impl Renderer {
     /// rebuild pipelines whose formats or sample count changed (see
     /// [`crate::pipeline::PipelineCache`]).
     pub fn set_settings(&mut self, view: ViewId, settings: ViewSettings) -> Result<()> {
-        validate_settings(&settings)?;
-        self.view_mut(view).settings = settings;
+        validate_settings(&settings, &self.caps)?;
+        self.view_mut(view).settings = effective(settings, &self.caps);
         Ok(())
+    }
+
+    /// The settings the view runs with. They are the ones it was given,
+    /// except on GL, where `samples` is 1. A game building pipelines before
+    /// the first frame takes the sample count from here.
+    pub fn settings(&self, view: ViewId) -> &ViewSettings {
+        &self.state(view).settings
     }
 
     /// The size the view is shown at; targets follow after scale and caps.
@@ -843,10 +990,10 @@ impl Renderer {
     /// result with [`Self::view_gpu_ms`]. It arrives a few frames late, by a
     /// mapped buffer that is never waited for (natively the device needs
     /// polling, as eframe's renderer does every frame); at most one
-    /// reading is in flight.
+    /// reading is in flight. Always off on GL (WebGL2 has no timestamps).
     pub fn set_gpu_timer(&mut self, max_views: u32, every: u64) -> bool {
         use starboard::gpu_timer::GpuTimer;
-        self.timing = (max_views > 0 && every > 0)
+        self.timing = (max_views > 0 && every > 0 && !self.caps.is_gl())
             .then(|| GpuTimer::with_timestamps(&self.device, &self.queue, max_views * 2))
             .flatten()
             .map(|timer| Timing {
@@ -1028,6 +1175,7 @@ impl Renderer {
                 frame,
                 input,
                 reuse_scene.contains(&frame.view),
+                self.depth_copy.as_ref(),
                 &mut encoder,
                 egui,
             )? {
@@ -1191,6 +1339,7 @@ fn render_view(
     frame: &ViewFrame,
     input: &FrameInput,
     reuse_scene: bool,
+    depth_blit: Option<&Blit>,
     encoder: &mut wgpu::CommandEncoder,
     egui: &mut egui_wgpu::Renderer,
 ) -> Result<bool> {
@@ -1245,6 +1394,7 @@ fn render_view(
         remade,
         &mut features,
         &mut steps,
+        depth_blit,
         encoder,
     );
     state.features = features;
@@ -1261,6 +1411,7 @@ fn run_view(
     remade: bool,
     features: &mut [FeatureSlot],
     steps: &mut [Box<dyn PostStep>],
+    depth_blit: Option<&Blit>,
     encoder: &mut wgpu::CommandEncoder,
 ) -> Result<()> {
     let id = frame.view;
@@ -1304,7 +1455,9 @@ fn run_view(
         }
     }
     // 3.–4. the scene
-    scene_passes(device, queue, state, frame, split, features, encoder);
+    scene_passes(
+        device, queue, state, frame, split, features, depth_blit, encoder,
+    );
     // 5. own passes on the resolved picture
     for slot in features.iter_mut() {
         let mut ctx = EncodeCtx {
@@ -1332,6 +1485,7 @@ fn draw_stages(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scene_passes(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1339,6 +1493,7 @@ fn scene_passes(
     frame: &ViewFrame,
     split: Split,
     features: &[FeatureSlot],
+    depth_blit: Option<&Blit>,
     encoder: &mut wgpu::CommandEncoder,
 ) {
     let targets = &state.targets;
@@ -1419,7 +1574,13 @@ fn scene_passes(
             size,
         );
     }
-    if let Some(depth_copy) = depth_copy {
+    if let Some(depth_copy) = depth_copy
+        && let Some(blit) = depth_blit
+    {
+        // GL cannot copy depth: draw it into the colour texture.
+        let group = blit.bind(device, &targets.depth_view);
+        blit.run(encoder, &group, 0, &depth_copy.view, false);
+    } else if let Some(depth_copy) = depth_copy {
         // The whole depth subresource, samples included.
         encoder.copy_texture_to_texture(
             targets.depth.as_image_copy(),
@@ -1523,6 +1684,11 @@ fn run_post(
             state.output.texture.as_image_copy(),
             texture.size(),
         );
+    }
+    if let Some(alias) = &state.output.alias {
+        alias
+            .blit
+            .run(encoder, &alias.group, 0, &state.output.egui_view, false);
     }
     Ok(())
 }

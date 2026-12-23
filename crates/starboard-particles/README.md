@@ -12,6 +12,9 @@ GPU particles on top of `starboard-render`.
   burst's age, so replay, seeking and slow motion need no saved GPU state.
 - **`continuous`** (feature): emitters over time (looping and simulated).
 
+Particles need compute. On the WebGL2 fallback they are a no-op
+(`Particles::supported`).
+
 Recipes, assets and tuning belong to the game; nothing of a game's data is in this
 crate. See [`docs/spacesim-parity.md`](docs/spacesim-parity.md) for what the base
 and one-shot layers reproduce exactly for the first game's explosions, and what a

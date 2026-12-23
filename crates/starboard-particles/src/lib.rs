@@ -10,6 +10,10 @@
 //! composed for its view, so it sees group 0 (the frame and the view's game
 //! slots) and calls `sb_light` and `sb_fog(color, world, SB_PARTICLE)`.
 //!
+//! On WebGL2 (no compute or storage buffers) particles are off: every call is
+//! taken and checked as usual, nothing is created or drawn, and
+//! [`base::Particles::supported`] returns false.
+//!
 //! Bind groups of particle pipelines: 0 = the view's frame; 1 = particle
 //! states and instances (starboard's); 2 = the game's [`base::ParticleSlots`].
 //!

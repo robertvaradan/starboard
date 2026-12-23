@@ -193,20 +193,25 @@ impl Emitters {
         let limits = device.limits();
         let emitter_bytes = u64::from(capacity) * EMITTER_BYTES;
         let motion_bytes = u64::from(particles.config().state_slots) * 32;
+        let supported = particles.supported();
         for (what, bytes) in [("emitters", emitter_bytes), ("velocities", motion_bytes)] {
             ensure!(
-                bytes <= u64::from(limits.max_storage_buffer_binding_size)
-                    && bytes <= limits.max_buffer_size,
+                !supported
+                    || bytes <= u64::from(limits.max_storage_buffer_binding_size)
+                        && bytes <= limits.max_buffer_size,
                 "The {what} take {bytes} bytes, past the device's storage buffer limit"
             );
         }
         let buffer = |label, size| {
+            let storage = if supported {
+                wgpu::BufferUsages::STORAGE
+            } else {
+                wgpu::BufferUsages::empty()
+            };
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
+                size: if supported { size } else { 16 },
+                usage: storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         };
@@ -372,7 +377,9 @@ impl Emitters {
         if frame.emitters.is_empty() {
             return Ok(());
         }
-        queue.write_buffer(&self.emitters, 0, bytemuck::cast_slice(&frame.emitters));
+        if particles.supported() {
+            queue.write_buffer(&self.emitters, 0, bytemuck::cast_slice(&frame.emitters));
+        }
         for (program, instances) in &frame.batches {
             particles.queue_instances(queue, *program, instances)?;
         }

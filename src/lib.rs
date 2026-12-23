@@ -3,6 +3,7 @@
 //! the tooling that lets scripts and agents drive a game: headless frames,
 //! a loopback HTTP bridge and a registry of named widgets.
 pub mod agent_bridge;
+pub mod capabilities;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod capture;
 pub mod fs;

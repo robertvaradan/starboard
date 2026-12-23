@@ -25,3 +25,6 @@ wgpu = { version = "=27.0.1", default-features = false, features = ["std", "wgsl
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 eframe = { version = "=0.33.3", default-features = false, features = ["wgpu"] }
 pollster = "0.4"
+starboard = { path = "../.." }
+# The GL backend test (WGL or EGL natively).
+wgpu = { version = "=27.0.1", default-features = false, features = ["gles"] }

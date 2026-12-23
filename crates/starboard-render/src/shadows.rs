@@ -109,6 +109,28 @@
 //! Limits: one 2D texture per [`DepthViews`] (two in live mode), sized at
 //! most `max_texture_dimension_2d` (8192 by default) with at most
 //! `max_texture_array_layers` (256) layers. Nothing waits on the GPU.
+//!
+//! # On GL (WebGL2)
+//!
+//! Comparison sampling (`textureSampleCompareLevel` and the lookups above)
+//! works on 2D maps, 2D arrays and cubes. The differences, which
+//! [`DepthViews::supports`] answers for the shapes:
+//! - A cube is a GL cube map: bind it as [`Shape::Cube`] and sample it by
+//!   direction. It has no [`Shape::D2Array`] view there, so face-by-face
+//!   lookups (`sb_cube_face` with `sb_shadow_pcf_layer`) don't work.
+//! - An ortho map with one layer has no [`Shape::D2Array`] view (use
+//!   [`Shape::D2`]).
+//! - Reading a depth value without comparing: bind the same view as an
+//!   unfilterable float texture (`texture_2d<f32>`), read it with
+//!   `textureSampleLevel` and [`plain_sampler`], and take `.x`. Not
+//!   `textureLoad`: naga cannot translate it on a depth type, and WebGL2
+//!   reads 0 from a depth texture that has no sampler bound.
+//! - Ortho maps whose layer count is a multiple of six get one unused layer,
+//!   so that GL does not take them for cubes.
+//! - [`DepthViews::copy_to_live`] draws each layer or face (GL cannot copy
+//!   depth textures). `DepthBias::clamp` must be 0.
+use crate::Capabilities;
+use crate::blit::Blit;
 use glam::{Mat4, Vec3};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -240,6 +262,10 @@ pub struct DepthViews {
     state: Cache,
     cache: Maps,
     live: Option<Maps>,
+    /// Drawing through GL (WebGL2).
+    gl: bool,
+    /// GL with a live map: the draws that stand for the texture copy.
+    live_draws: Option<LiveDraws>,
     /// Set once the first encode has cleared every layer to 1.
     cleared: AtomicBool,
 }
@@ -275,6 +301,12 @@ impl Cache {
     }
 }
 
+struct LiveDraws {
+    blit: Blit,
+    /// Reads the whole cache: every layer of an array, or a cube.
+    group: wgpu::BindGroup,
+}
+
 /// One texture with its attachment and binding views.
 struct Maps {
     texture: wgpu::Texture,
@@ -287,13 +319,15 @@ struct Maps {
     cube: Option<wgpu::TextureView>,
 }
 impl Maps {
-    fn new(device: &wgpu::Device, desc: &DepthViewsDesc, label: &str) -> Self {
+    fn new(device: &wgpu::Device, desc: &DepthViewsDesc, label: &str, gl: bool) -> Self {
+        // GL takes a square 2D texture of 6n layers for a cube.
+        let pad = gl && desc.kind == DepthKind::Ortho && desc.layers.is_multiple_of(6);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
                 width: desc.size,
                 height: desc.size,
-                depth_or_array_layers: desc.layers,
+                depth_or_array_layers: desc.layers + u32::from(pad),
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -344,6 +378,17 @@ impl Maps {
                 desc.label, desc.kind, desc.layers
             )
         })
+    }
+}
+
+/// See [`DepthViews::supports`].
+fn supports_shape(shape: Shape, kind: DepthKind, layers: u32, gl: bool) -> bool {
+    match (shape, kind) {
+        (Shape::D2, DepthKind::Ortho) => layers == 1,
+        (Shape::D2Array, DepthKind::Ortho) => !gl || layers > 1,
+        (Shape::D2Array, DepthKind::Cube) => !gl,
+        (Shape::Cube, DepthKind::Cube) => true,
+        (Shape::D2, DepthKind::Cube) | (Shape::Cube, DepthKind::Ortho) => false,
     }
 }
 
@@ -407,12 +452,32 @@ impl DepthViews {
                 desc.layers
             ),
         }
-        let cache = Maps::new(device, &desc, desc.label);
+        let gl = Capabilities::from_limits(device).is_gl();
+        let cache = Maps::new(device, &desc, desc.label, gl);
         let live = desc
             .live
-            .then(|| Maps::new(device, &desc, &format!("{} live", desc.label)));
+            .then(|| Maps::new(device, &desc, &format!("{} live", desc.label), gl));
+        let live_draws = (gl && desc.live).then(|| {
+            let cube = desc.kind == DepthKind::Cube;
+            let (blit, source) = if cube {
+                let view = cache.cube.as_ref().expect("a cube has a cube view");
+                (Blit::depth_layers(device, DEPTH_FORMAT, true), view)
+            } else if desc.layers == 1 {
+                // The texture is 2D to GL, and its only layer is 0.
+                (Blit::depth(device, DEPTH_FORMAT), &cache.layers[0])
+            } else {
+                (
+                    Blit::depth_layers(device, DEPTH_FORMAT, false),
+                    &cache.d2_array,
+                )
+            };
+            let group = blit.bind(device, source);
+            LiveDraws { blit, group }
+        });
         Self {
             desc,
+            gl,
+            live_draws,
             state: Cache {
                 rule,
                 drawn: None,
@@ -514,6 +579,12 @@ impl DepthViews {
     pub fn copy_to_live(&self, encoder: &mut wgpu::CommandEncoder) {
         let live = self.live_maps();
         self.clear_once(encoder);
+        if let Some(draws) = &self.live_draws {
+            for (layer, target) in (0..).zip(&live.layers) {
+                draws.blit.run(encoder, &draws.group, layer, target, true);
+            }
+            return;
+        }
         encoder.copy_texture_to_texture(
             self.cache.texture.as_image_copy(),
             live.texture.as_image_copy(),
@@ -539,14 +610,35 @@ impl DepthViews {
         ));
     }
 
-    /// The cache, for binding. Panics for a shape the kind or layer count
-    /// doesn't allow.
+    /// Whether [`Self::view`] in `shape` can be bound: the kind and layer
+    /// count allow it, and on GL the shape matches the texture (see "On GL"
+    /// in the module docs).
+    pub fn supports(&self, shape: Shape) -> bool {
+        supports_shape(shape, self.desc.kind, self.desc.layers, self.gl)
+    }
+
+    /// The cache, for binding. Panics for a shape that is not
+    /// [`Self::supports`]ed.
     pub fn view(&self, shape: Shape) -> &wgpu::TextureView {
+        self.check_shape(shape);
         self.cache.view(shape, &self.desc)
+    }
+
+    fn check_shape(&self, shape: Shape) {
+        assert!(
+            self.supports(shape),
+            "{}: no {shape:?} view of {:?} depth views with {} layers{}",
+            self.desc.label,
+            self.desc.kind,
+            self.desc.layers,
+            if self.gl { " on GL" } else { "" }
+        );
     }
     /// The live map, for binding; None without live mode.
     pub fn live_view(&self, shape: Shape) -> Option<&wgpu::TextureView> {
-        Some(self.live.as_ref()?.view(shape, &self.desc))
+        let live = self.live.as_ref()?;
+        self.check_shape(shape);
+        Some(live.view(shape, &self.desc))
     }
     /// The cache texture, for captures and tests.
     pub fn texture(&self) -> &wgpu::Texture {

@@ -32,10 +32,12 @@ eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wa
 wgpu = { version = "=27.0.1", default-features = false, features = ["vulkan", "metal"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { version = "=27.0.1", default-features = false, features = ["webgpu"] }
+wgpu = { version = "=27.0.1", default-features = false, features = ["webgpu", "webgl"] }
 
 [dev-dependencies]
-naga = { version = "27.0.3", features = ["wgsl-in"] }
+naga = { version = "=27.0.3", features = ["wgsl-in", "glsl-out"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "0.4"
+# The GL backend tests (WGL or EGL natively).
+wgpu = { version = "=27.0.1", default-features = false, features = ["gles"] }

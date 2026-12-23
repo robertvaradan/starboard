@@ -298,6 +298,8 @@ pub struct ViewCtx<'a> {
     pub queue: &'a wgpu::Queue,
     pub view: ViewId,
     pub settings: &'a ViewSettings,
+    /// What the device can do ([`Renderer::capabilities`]).
+    pub capabilities: &'a crate::Capabilities,
     /// Target size in pixels, after scale and caps.
     pub size: [u32; 2],
     pub camera: &'a ViewCamera,
@@ -328,7 +330,9 @@ impl ViewCtx<'_> {
 
     /// The bind group layout entry for the scene depth
     /// ([`DrawCtx::scene_depth`]) at `binding`: depth sample type, 2D,
-    /// multisampled when the view is.
+    /// multisampled when the view is. On GL (WebGL2) the depth is bound as
+    /// an unfilterable float instead, which is what
+    /// [`Self::scene_depth_wgsl_type`] declares there.
     pub fn scene_depth_layout_entry(
         &self,
         binding: u32,
@@ -338,7 +342,11 @@ impl ViewCtx<'_> {
             binding,
             visibility,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Depth,
+                sample_type: if self.capabilities.is_gl() {
+                    wgpu::TextureSampleType::Float { filterable: false }
+                } else {
+                    wgpu::TextureSampleType::Depth
+                },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: self.settings.samples > 1,
             },
@@ -348,12 +356,32 @@ impl ViewCtx<'_> {
 
     /// The WGSL type of the scene depth: `texture_depth_2d`, or
     /// `texture_depth_multisampled_2d` when the view has several samples.
+    /// On GL the view is of an `R32Float` copy, `texture_2d<f32>`, so
+    /// `textureLoad` gives a `vec4` whose `x` is the depth (GL views are
+    /// single-sample).
+    /// [`Self::scene_depth_wgsl`] hides the difference.
     pub fn scene_depth_wgsl_type(&self) -> &'static str {
-        if self.settings.samples > 1 {
+        if self.capabilities.is_gl() {
+            "texture_2d<f32>"
+        } else if self.settings.samples > 1 {
             "texture_depth_multisampled_2d"
         } else {
             "texture_depth_2d"
         }
+    }
+
+    /// WGSL declaring the scene depth at `group` / `binding` and
+    /// `fn sb_load_scene_depth(pixel: vec2<i32>) -> f32` reading it (sample 0
+    /// with several samples), right on every backend. Bind it with
+    /// [`Self::scene_depth_layout_entry`].
+    pub fn scene_depth_wgsl(&self, group: u32, binding: u32) -> String {
+        let channel = if self.capabilities.is_gl() { ".x" } else { "" };
+        format!(
+            "@group({group}) @binding({binding}) var sb_scene_depth_map: {};\n\
+             fn sb_load_scene_depth(pixel: vec2<i32>) -> f32 {{\n\
+             return textureLoad(sb_scene_depth_map, pixel, 0){channel};\n}}\n",
+            self.scene_depth_wgsl_type()
+        )
     }
 
     /// What pipelines for this view must match; see [`crate::pipeline`]:

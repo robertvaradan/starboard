@@ -120,27 +120,35 @@ impl Composite {
     }
 
     fn source(&self) -> String {
-        let levels = self.levels();
-        let bindings: String = (0..levels)
-            .map(|i| {
-                format!(
-                    "@group(0) @binding({}) var glow{i}: texture_2d<f32>;\n",
-                    3 + i
-                )
-            })
-            .collect();
-        let add: String = (0..levels)
-            .map(|i| format!("    c += params.weights[{i}] * bicubic(glow{i}, uv);\n"))
-            .collect();
-        let grade =
-            self.settings.grade.clone().unwrap_or_else(|| {
-                "fn sb_grade(c: vec3<f32>) -> vec3<f32> { return c; }".to_string()
-            });
-        include_str!("composite.wgsl")
-            .replace("{{LEVEL_BINDINGS}}", &bindings)
-            .replace("{{GLOW_ADD}}", &add)
-            .replace("{{GRADE}}", &grade)
+        shader_source(&self.settings)
     }
+}
+
+/// The composite's WGSL for these settings (without the uniformity prefix).
+pub(crate) fn shader_source(settings: &CompositeSettings) -> String {
+    let levels = settings
+        .glow
+        .as_ref()
+        .map_or(0, |glow| glow.levels as usize);
+    let bindings: String = (0..levels)
+        .map(|i| {
+            format!(
+                "@group(0) @binding({}) var glow{i}: texture_2d<f32>;\n",
+                3 + i
+            )
+        })
+        .collect();
+    let add: String = (0..levels)
+        .map(|i| format!("    c += params.weights[{i}] * bicubic(glow{i}, uv);\n"))
+        .collect();
+    let grade = settings
+        .grade
+        .clone()
+        .unwrap_or_else(|| "fn sb_grade(c: vec3<f32>) -> vec3<f32> { return c; }".to_string());
+    include_str!("composite.wgsl")
+        .replace("{{LEVEL_BINDINGS}}", &bindings)
+        .replace("{{GLOW_ADD}}", &add)
+        .replace("{{GRADE}}", &grade)
 }
 
 fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEntry<'_> {

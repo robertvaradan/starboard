@@ -9,6 +9,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
+use starboard_render::capabilities::Capabilities;
 use starboard_render::pipeline::PipelineKey;
 use starboard_render::wgsl::Hooks;
 use starboard_render::{
@@ -94,8 +95,8 @@ struct GpuDispatch {
 
 struct Program {
     slots: u32,
-    pipeline: wgpu::ComputePipeline,
-    group: wgpu::BindGroup,
+    /// The pipeline and its group 1; None without compute.
+    gpu: Option<(wgpu::ComputePipeline, wgpu::BindGroup)>,
 }
 
 /// A draw, with what it takes to remake its pipeline when the view's
@@ -313,6 +314,8 @@ pub struct Particles {
     shared: Rc<RefCell<Shared>>,
     /// The view's size as of the last `resize`.
     size: Option<[u32; 2]>,
+    /// Whether the device has compute; without it nothing is drawn.
+    supported: bool,
 }
 
 impl Particles {
@@ -391,17 +394,19 @@ impl Particles {
             "Sample count must be 1, 2, 4 or 8"
         );
         let limits = device.limits();
+        let supported = Capabilities::from_limits(device).compute;
         let state_bytes = u64::from(config.state_slots) * STATE_BYTES;
         ensure!(
-            state_bytes <= u64::from(limits.max_storage_buffer_binding_size)
-                && state_bytes <= limits.max_buffer_size,
+            !supported
+                || state_bytes <= u64::from(limits.max_storage_buffer_binding_size)
+                    && state_bytes <= limits.max_buffer_size,
             "{} state slots are {state_bytes} bytes, past the device's storage buffer limit of {}",
             config.state_slots,
             limits.max_storage_buffer_binding_size
         );
         let instance_bytes = u64::from(config.max_instances) * INSTANCE_BYTES;
         ensure!(
-            instance_bytes <= u64::from(limits.max_storage_buffer_binding_size),
+            !supported || instance_bytes <= u64::from(limits.max_storage_buffer_binding_size),
             "{} instances are past the device's storage buffer limit",
             config.max_instances
         );
@@ -412,7 +417,7 @@ impl Particles {
                 entry.binding
             );
         }
-        let slots_layout = (!slots.entries.is_empty()).then(|| {
+        let slots_layout = (supported && !slots.entries.is_empty()).then(|| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("particle slots"),
                 entries: &slots.entries,
@@ -420,7 +425,15 @@ impl Particles {
         });
         let dispatch_stride = u64::from(limits.min_uniform_buffer_offset_alignment)
             .max(size_of::<GpuDispatch>() as u64);
-        let buffer = |label, size, usage| {
+        // Without compute nothing is stored: a few bytes and no storage
+        // usage keep the accessors working.
+        let buffer = |label, size: u64, mut usage: wgpu::BufferUsages| {
+            let size = if supported || usage.contains(wgpu::BufferUsages::UNIFORM) {
+                size
+            } else {
+                usage.remove(wgpu::BufferUsages::STORAGE);
+                16
+            };
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
@@ -469,7 +482,16 @@ impl Particles {
             cursor: 0,
             shared: Rc::new(RefCell::new(shared)),
             size: None,
+            supported,
         })
+    }
+
+    /// False where the device has no compute or storage buffers (WebGL2).
+    /// These particles then take programs, draws and instances and check
+    /// them as usual, but create no pipelines or storage buffers and draw
+    /// nothing; [`SmokeResolve`] leaves the picture as it is.
+    pub fn supported(&self) -> bool {
+        self.supported
     }
 
     /// A compute program over `instances × layout.slots()` slots.
@@ -499,6 +521,14 @@ impl Particles {
             recipes,
         )?;
         wgsl::validate(&source).context("Composed particle program")?;
+        if !self.supported {
+            let id = ProgramId(self.programs.len() as u32);
+            self.programs.push(Program {
+                slots: layout.slots(),
+                gpu: None,
+            });
+            return Ok(id);
+        }
         let compute = wgpu::ShaderStages::COMPUTE;
         let mut entries = vec![
             storage_entry(0, compute, false),
@@ -581,8 +611,7 @@ impl Particles {
         let id = ProgramId(self.programs.len() as u32);
         self.programs.push(Program {
             slots: layout.slots(),
-            pipeline,
-            group,
+            gpu: Some((pipeline, group)),
         });
         Ok(id)
     }
@@ -599,6 +628,10 @@ impl Particles {
         mesh: Mesh,
         options: ProgramOptions,
     ) -> Result<()> {
+        if !self.supported {
+            self.program(program)?;
+            return check_bindings(&options, false);
+        }
         let draw = self.make_draw(program, draw, mesh, options)?;
         self.shared.borrow_mut().draws.push(draw);
         Ok(())
@@ -613,6 +646,9 @@ impl Particles {
     /// the view drops the override and the view's own depth takes over again.
     /// Smoke draws read the view's stored depth in [`SmokeResolve`].
     pub fn set_scene_depth(&mut self, depth: &wgpu::TextureView) {
+        if !self.supported {
+            return;
+        }
         let mut shared = self.shared.borrow_mut();
         shared.hand_bound = true;
         shared.bind_depth(&self.device, depth, false);
@@ -721,6 +757,9 @@ impl Particles {
 
     /// Swaps the resources behind the game's group 2 (the layout stays).
     pub fn set_slots(&mut self, entries: &[wgpu::BindGroupEntry<'_>]) -> Result<()> {
+        if !self.supported && !self.slots.entries.is_empty() {
+            return Ok(());
+        }
         let Some(layout) = &self.slots_layout else {
             bail!("These particles declared no slots");
         };
@@ -743,7 +782,7 @@ impl Particles {
     /// picture. Add it to the view's post chain; the view needs
     /// `store_depth`.
     pub fn smoke_resolve(&self) -> SmokeResolve {
-        SmokeResolve::new(Rc::clone(&self.shared))
+        SmokeResolve::new(Rc::clone(&self.shared), self.supported)
     }
 
     // ----- Slots -----
@@ -850,6 +889,9 @@ impl Particles {
                 self.config.state_slots
             );
         }
+        if !self.supported {
+            return Ok(());
+        }
         let batch = Batch {
             program,
             first: self.cursor,
@@ -909,10 +951,11 @@ impl Particles {
             });
             for (index, batch) in self.pending.iter().enumerate() {
                 let program = &self.programs[batch.program.0 as usize];
-                pass.set_pipeline(&program.pipeline);
+                let (pipeline, group) = program.gpu.as_ref().expect("queued only with compute");
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, frame_group, &[]);
                 let offset = index as u64 * self.dispatch_stride;
-                pass.set_bind_group(1, &program.group, &[offset as u32]);
+                pass.set_bind_group(1, group, &[offset as u32]);
                 if let Some(group) = &slots_group {
                     pass.set_bind_group(2, group, &[]);
                 }

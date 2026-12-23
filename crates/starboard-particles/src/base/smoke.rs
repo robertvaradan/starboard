@@ -267,11 +267,14 @@ impl WeightedBlend {
 pub struct SmokeResolve {
     shared: Rc<RefCell<Shared>>,
     targets: Option<WeightedBlend>,
+    /// False without compute: there is never any smoke.
+    supported: bool,
 }
 impl SmokeResolve {
-    pub(crate) fn new(shared: Rc<RefCell<Shared>>) -> Self {
+    pub(crate) fn new(shared: Rc<RefCell<Shared>>, supported: bool) -> Self {
         Self {
             shared,
+            supported,
             targets: None,
         }
     }
@@ -281,6 +284,9 @@ impl PostStep for SmokeResolve {
         true
     }
     fn resize(&mut self, setup: &PostSetup<'_>) -> Result<()> {
+        if !self.supported {
+            return Ok(());
+        }
         self.targets = Some(WeightedBlend::new(
             setup.device,
             setup.input_size,

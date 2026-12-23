@@ -3,10 +3,12 @@
 use eframe::egui_wgpu::WgpuSetupCreateNew;
 use std::sync::Arc;
 
-/// The one backend each platform is drawn with.
+/// The backend each platform is drawn with. In a browser WebGPU is used
+/// where it works and WebGL2 otherwise (see
+/// [`crate::capabilities::Capabilities`]).
 pub fn backends() -> wgpu::Backends {
     if cfg!(target_arch = "wasm32") {
-        wgpu::Backends::BROWSER_WEBGPU
+        wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
     } else if cfg!(target_os = "macos") {
         wgpu::Backends::METAL
     } else {
@@ -16,7 +18,9 @@ pub fn backends() -> wgpu::Backends {
 
 /// A high-performance device on [`backends`], asking for `features` where the
 /// adapter has them. `wgpu::Limits::default()` is what WebGPU guarantees, so
-/// limits at or under it work in every browser.
+/// limits at or under it work in every WebGPU browser. On a GL adapter (the
+/// WebGL2 fallback) `limits` cannot be met and [`gl_limits`] is asked for
+/// instead.
 pub fn wgpu_setup(
     label: &'static str,
     features: wgpu::Features,
@@ -28,10 +32,22 @@ pub fn wgpu_setup(
     setup.device_descriptor = Arc::new(move |adapter| wgpu::DeviceDescriptor {
         label: Some(label),
         required_features: adapter.features() & features,
-        required_limits: limits.clone(),
+        required_limits: if adapter.get_info().backend == wgpu::Backend::Gl {
+            gl_limits(adapter.limits())
+        } else {
+            limits.clone()
+        },
         ..Default::default()
     });
     setup
+}
+
+/// What a WebGL2 device is asked for: WebGL2's guaranteed limits, with the
+/// adapter's texture sizes and buffer alignments.
+pub fn gl_limits(adapter: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits::downlevel_webgl2_defaults()
+        .using_resolution(adapter.clone())
+        .using_alignment(adapter)
 }
 
 /// Command-line style arguments for a browser page, from its query string:

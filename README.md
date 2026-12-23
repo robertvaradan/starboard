@@ -1,12 +1,13 @@
 # starboard
 
 The game-agnostic layer under a [wgpu](https://wgpu.rs) + [egui](https://egui.rs)
-game, so the same code runs in a native window and on a web page (WebGPU, one
-thread). It holds no physics or game rules: only the parts every game on this
+game, so the same code runs in a native window and on a web page (WebGPU, or
+WebGL2 where the browser has no WebGPU; one thread). It holds no physics or game rules: only the parts every game on this
 stack needs to start, save, draw and be driven by tools.
 
 | Module | Natively | In the browser |
 | --- | --- | --- |
+| `capabilities` | what the device can do: backend, compute, timestamps, float render targets, per-stage binding limits | same |
 | `shell` | `wgpu_setup` picks Vulkan or Metal | `run` starts the app on a canvas; `page_args` turns `?a&b=c` into `--a --b c`; `show_progress` and `yield_to_page` drive a loading bar through long start-up work; `page_files` hands over what `web/loader.js` downloaded |
 | `fs` | re-exports `std::fs` | the same API over an in-memory tree saved to IndexedDB; `mount` loads it, `save_error` tells when the browser could not store a change |
 | `time` | `Instant`, `SystemTime` | the same types, backed by `performance.now()` |
@@ -123,13 +124,62 @@ its files with `shell::page_files().await`.
 
 ## The browser, in short
 
-- WebGPU only. There is no WebGL fallback, so compute shaders and storage
-  buffers work everywhere the game starts.
+- WebGPU where it works, else WebGL2 (below). Compute shaders and storage
+  buffers exist only with WebGPU.
 - One thread. rayon runs its work on the calling thread; nothing may block
   waiting for the GPU, so map buffers and read them on a later frame.
 - Chrome rejects WGSL that calls derivatives in non-uniform control flow.
   Starting a shader with `diagnostic(off, derivative_uniformity);` keeps the
   native behaviour.
+
+## WebGL2 fallback: what works, what doesn't
+
+On the web `shell::wgpu_setup` offers WebGPU and WebGL2 (`webgl` feature of
+wgpu). eframe tries WebGPU first and uses WebGL2 when the browser has none; the
+device is then asked for WebGL2's limits (`shell::gl_limits`) instead of the
+game's. Ask `starboard::capabilities::Capabilities` (or
+`Renderer::capabilities`) before using what WebGL2 lacks. WebGPU behaviour and
+limits are unchanged.
+
+Works on GL (see the crate docs of `starboard-render` for the details):
+
+- views, stages, features, game slots, WGSL compose and hooks (standard fog,
+  sky, light), camera maths, post chains including the `post` composite;
+- scene copy and scene depth in pass B, `store_depth`;
+- depth views: 2D, array and cube maps with comparison sampling, cached and
+  live.
+
+Doesn't work, or differs:
+
+- **Particles** (`starboard-particles`): off. They accept the same calls, make
+  no compute pipeline or storage buffer and draw nothing;
+  `Particles::supported` says so and `SmokeResolve` passes the picture on.
+- **GPU timer**: off; `set_gpu_timer` returns false and `view_gpu_ms` is None.
+- **Compute in games**: no compute pipelines or storage buffers. Starboard
+  takes `COMPUTE` off the visibility of group-0 game slots (and leaves out a
+  slot only compute would see); the game must not create its own compute
+  pipelines.
+- **MSAA**: views render single-sampled (`Renderer::settings` shows it), as
+  WebGL2 cannot read a multisampled depth.
+- **Scene depth type**: `texture_2d<f32>`, not `texture_depth_2d` (naga cannot
+  translate `textureLoad` on a depth texture). `ViewCtx::scene_depth_wgsl`
+  declares it and a loading function for both.
+- **Reading depth without comparing** (a post step's `store_depth` view, a
+  depth view): sample it with a non-filtering sampler through a
+  `texture_2d<f32>` binding; `textureLoad` reads 0 on WebGL2.
+- **Depth views**: no `Shape::D2Array` view of a cube or of a one-layer map;
+  read depth values without comparing through an unfilterable float binding
+  (`DepthViews::supports`, `shadows` docs).
+- `Rgba16Float` targets need `EXT_color_buffer_float`
+  (`Capabilities::float_targets`); without it `create_view` returns an `Err`,
+  and a frame that asks for the scene depth (an `R32Float` copy) returns one.
+- Texture `view_formats` don't exist; `Output::EguiAs` and `TextureAs` still
+  work, through a second texture starboard fills after the post chain. A
+  game's own `view_formats` textures fail.
+- Binding budget per shader stage: 16 sampled textures, 16 samplers, 11
+  uniform buffers (starboard's group 0 takes 3 of them, 2 without `fog`), no
+  storage, 4 bind groups, uniform blocks of 16 KiB.
+- The wasm file is larger, as it holds wgpu's GL backend too.
 
 ## License
 
