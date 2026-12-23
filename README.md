@@ -18,7 +18,7 @@ stack needs to start, save, draw and be driven by tools.
 | `gpu_timer` | times render and compute passes with timestamp queries: one span, or any number of timestamps the passes choose, summed by span; measures only the frames you pick, read back without stalling | same, where the browser offers timestamp queries |
 | `msaa` | `supported_samples` lists the sample counts (1, 2, 4, 8) a device can draw a set of formats with; `nearest_samples` maps a wish onto one | same |
 | `view_size` | `ViewSize::target` turns a window's size into the size of the target a scene is drawn at: a scale (above or below 1), a GPU size limit and an optional line cap | same |
-| `capture` | `read_rgba8` reads a texture back as tightly packed RGBA bytes, `save_png` writes them, `capture_png` does both | — |
+| `capture` | `read_rgba8` reads a texture back as tightly packed RGBA bytes, `save_png` writes them, `capture_png` does both | â€” |
 
 Two more crates in this workspace draw. Games add their own look through
 their public API (stages, WGSL hooks, post steps) instead of patching them;
