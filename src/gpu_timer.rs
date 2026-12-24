@@ -49,9 +49,14 @@ const SLOTS: usize = 4;
 const FREE: u8 = 0;
 const PENDING: u8 = 1;
 const READY: u8 = 2;
+/// The mapping failed. wgpu still counts the buffer as mapped and would panic
+/// on mapping it again, so it is replaced before the slot is free.
+const FAILED: u8 = 3;
 
 /// A set of GPU timestamps, read back a few frames after they are written.
 pub struct GpuTimer {
+    /// For replacing a readback buffer whose mapping failed.
+    device: wgpu::Device,
     queries: wgpu::QuerySet,
     /// How many timestamps a reading holds.
     count: u32,
@@ -97,16 +102,12 @@ impl GpuTimer {
         });
         let slots = (0..SLOTS)
             .map(|_| {
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("gpu timer readback"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let buffer = readback_buffer(device, bytes);
                 (buffer, Arc::new(AtomicU8::new(FREE)))
             })
             .collect();
         Some(Self {
+            device: device.clone(),
             queries,
             count,
             resolve,
@@ -223,7 +224,10 @@ impl GpuTimer {
             buffer
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |result| {
-                    state.store(if result.is_ok() { READY } else { FREE }, Ordering::Release);
+                    state.store(
+                        if result.is_ok() { READY } else { FAILED },
+                        Ordering::Release,
+                    );
                 });
         }
     }
@@ -250,11 +254,21 @@ impl GpuTimer {
         Some(ticks_to_ms(span_ticks(&self.ticks, spans), self.period))
     }
 
-    /// Takes in every finished reading.
+    /// Takes in every finished reading, and replaces the buffer of every
+    /// failed one.
     fn collect(&mut self) {
-        for (buffer, state) in &self.slots {
-            if state.load(Ordering::Acquire) != READY {
-                continue;
+        let bytes = u64::from(self.count) * 8;
+        for (buffer, state) in &mut self.slots {
+            match state.load(Ordering::Acquire) {
+                READY => {}
+                FAILED => {
+                    // No `unmap`: nothing was mapped, and native wgpu reports
+                    // that as an error.
+                    *buffer = readback_buffer(&self.device, bytes);
+                    state.store(FREE, Ordering::Release);
+                    continue;
+                }
+                _ => continue,
             }
             self.ticks = {
                 let range = buffer.slice(..).get_mapped_range();
@@ -274,6 +288,16 @@ impl GpuTimer {
             }
         }
     }
+}
+
+/// A buffer a reading of `bytes` bytes is copied to and mapped from.
+fn readback_buffer(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gpu timer readback"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 /// The ticks between the two timestamps of each pair in `spans` (the second
@@ -415,5 +439,57 @@ mod tests {
         assert!(timer.last_ms.is_none(), "only two-timestamp timers set it");
         let ms = timer.span_ms(&[[0, 1], [2, 3]]).unwrap();
         assert!(ms.is_finite() && ms >= 0.0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_failed_map_gets_a_fresh_buffer() {
+        let Some((device, queue)) = device() else {
+            eprintln!("skipped: no GPU adapter with timestamp queries");
+            return;
+        };
+        let mut timer = GpuTimer::new(&device, &queue).unwrap();
+        let submit = |timer: &mut GpuTimer| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: timer.compute_writes_at(Some(0), Some(1)),
+                });
+            }
+            timer.end(&mut encoder);
+            queue.submit([encoder.finish()]);
+            timer.submitted();
+        };
+        let poll = || {
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("GPU poll");
+        };
+
+        timer.begin();
+        submit(&mut timer);
+        let failed = timer.slots[0].0.clone();
+        // Destroying a buffer while its mapping is pending fails the mapping.
+        failed.destroy();
+        poll();
+        assert_eq!(timer.slots[0].1.load(Ordering::Acquire), FAILED);
+
+        // Every later frame takes the first free slot: the replaced one.
+        for _ in 0..3 {
+            timer.begin();
+            assert!(timer.measuring());
+            assert!(timer.slots[0].0 != failed);
+            submit(&mut timer);
+            poll();
+        }
+        timer.begin_if(false);
+        assert_eq!(timer.last_ticks().len(), 2);
+        assert!(
+            timer
+                .slots
+                .iter()
+                .all(|(_, s)| s.load(Ordering::Acquire) == FREE)
+        );
     }
 }
