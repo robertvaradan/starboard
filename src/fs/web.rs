@@ -4,9 +4,12 @@
 //!
 //! IndexedDB answers later, so a change is never refused where it is made.
 //! Everything changed before the code returns to the browser is stored in one
-//! transaction, all or nothing. What could not be stored is tried again with
-//! the next change; until it succeeds, [`save_error`] says why, and the
-//! browser asks before leaving the page.
+//! transaction, all or nothing. Only one transaction is under way at a time:
+//! what changes meanwhile goes in the next one, so the store never holds a
+//! later change without an earlier one. What could not be stored stays queued
+//! and is tried again with later changes, at once when there is a new one and
+//! otherwise after a growing pause. Until it succeeds, [`save_error`] says why.
+//! The browser asks before leaving the page while anything is unsaved.
 //!
 //! Paths are Unix-style. Relative paths start at the root, which stands in
 //! for the native game's working directory.
@@ -26,6 +29,9 @@ use web_sys::{
 use web_time::{Duration, SystemTime, UNIX_EPOCH};
 
 const STORE: &str = "files";
+/// The pause before trying a failed write again, doubled after each failure.
+const FIRST_RETRY_MS: i32 = 1_000;
+const LONGEST_RETRY_MS: i32 = 30_000;
 
 struct Disk {
     files: BTreeMap<String, (Vec<u8>, SystemTime)>,
@@ -34,9 +40,11 @@ struct Disk {
     db: Option<(String, IdbDatabase)>,
     /// What IndexedDB has yet to be given.
     changed: BTreeSet<String>,
-    /// [`store_changes`] runs once the current code returns to the browser.
-    queued: bool,
-    /// Why the newest change to fail is not stored.
+    /// [`store_changes`] is running, or about to.
+    writing: bool,
+    /// Ends the pause before the next attempt.
+    wake: Option<js_sys::Function>,
+    /// Why changes are not stored.
     failure: Option<String>,
 }
 thread_local! {
@@ -45,7 +53,8 @@ thread_local! {
         dirs: BTreeSet::from(["/".to_owned()]),
         db: None,
         changed: BTreeSet::new(),
-        queued: false,
+        writing: false,
+        wake: None,
         failure: None,
     });
 }
@@ -96,7 +105,7 @@ fn inside(key: &str) -> String {
 }
 
 /// Why changes are not stored, until they are. They stay readable and are
-/// tried again with the next change, but are gone once the page closes.
+/// tried again, but are gone if the page closes first.
 pub fn save_error() -> Option<String> {
     DISK.with(|disk| disk.borrow().failure.clone())
 }
@@ -107,66 +116,84 @@ fn persist(disk: &mut Disk, key: &str) {
         return;
     }
     disk.changed.insert(key.to_owned());
-    if !std::mem::replace(&mut disk.queued, true) {
+    if !std::mem::replace(&mut disk.writing, true) {
         wasm_bindgen_futures::spawn_local(store_changes());
+    } else if let Some(wake) = disk.wake.take() {
+        // Resolves a promise, so nothing runs until this code has returned.
+        let _ = wake.call0(&JsValue::NULL);
     }
 }
-/// Stores everything changed so far as it is now.
+/// The only writer: stores what has changed, as it is now, one transaction
+/// after another until nothing is left.
 async fn store_changes() {
-    let (name, db, mut names) = {
-        let Some(batch) = DISK.with(|disk| {
+    let mut retry_ms = FIRST_RETRY_MS;
+    loop {
+        let Some((name, db, mut names)) = DISK.with(|disk| {
             let disk = &mut *disk.borrow_mut();
-            disk.queued = false;
-            let (name, db) = disk.db.clone()?;
-            Some((name, db, std::mem::take(&mut disk.changed)))
+            let next = disk.db.clone().filter(|_| !disk.changed.is_empty());
+            disk.writing = next.is_some();
+            next.map(|(name, db)| (name, db, std::mem::take(&mut disk.changed)))
         }) else {
             return;
         };
-        batch
-    };
-    if names.is_empty() {
-        return;
-    }
-    // Nothing may be awaited before the transaction is sent, or leaving the
-    // page right after a change would lose it.
-    let outcome = match send(&db, &names) {
-        Ok(sent) => finished(&sent).await,
-        // Browsers may drop a connection, such as when the player clears the
-        // site's data. Everything is still in memory, so start again.
-        Err(_) => match open(&name).await {
-            Ok((db, created)) => {
-                DISK.with(|disk| {
-                    let disk = &mut *disk.borrow_mut();
-                    if created {
-                        names.extend(disk.files.keys().chain(&disk.dirs).cloned());
-                    }
-                    disk.db = Some((name, db.clone()));
-                });
-                match send(&db, &names) {
-                    Ok(sent) => finished(&sent).await,
-                    Err(e) => Err(describe(&e)),
-                }
-            }
-            Err(e) => Err(describe(&e)),
-        },
-    };
-    DISK.with(|disk| {
-        let disk = &mut *disk.borrow_mut();
-        match outcome {
-            Ok(()) if disk.changed.is_empty() => disk.failure = None,
-            // Storage works again, or something newer is already queued.
+        match store(name, db, &mut names).await {
             Ok(()) => {
-                if !std::mem::replace(&mut disk.queued, true) {
-                    wasm_bindgen_futures::spawn_local(store_changes());
-                }
+                // Whatever failed before was in this transaction.
+                DISK.with(|disk| disk.borrow_mut().failure = None);
+                retry_ms = FIRST_RETRY_MS;
             }
             Err(e) => {
-                web_sys::console::error_1(&format!("Cannot store files: {e}").into());
-                disk.changed.append(&mut names);
-                disk.failure = Some(e);
+                DISK.with(|disk| {
+                    let disk = &mut *disk.borrow_mut();
+                    disk.changed.append(&mut names);
+                    if disk.failure.as_ref() != Some(&e) {
+                        web_sys::console::error_1(&format!("Cannot store files: {e}").into());
+                        disk.failure = Some(e);
+                    }
+                });
+                pause(retry_ms).await;
+                retry_ms = (retry_ms * 2).min(LONGEST_RETRY_MS);
             }
         }
+    }
+}
+/// Stores `names` in one transaction, reopening the database if need be.
+async fn store(name: String, db: IdbDatabase, names: &mut BTreeSet<String>) -> Result<(), String> {
+    // Nothing may be awaited before the transaction is sent, or leaving the
+    // page right after a change would lose it.
+    let sent = match send(&db, names) {
+        Ok(sent) => sent,
+        // Browsers may drop a connection, such as when the player clears the
+        // site's data. Everything is still in memory, so start again.
+        Err(_) => {
+            let (db, created) = open(&name).await.map_err(|e| describe(&e))?;
+            DISK.with(|disk| {
+                let disk = &mut *disk.borrow_mut();
+                if created {
+                    names.extend(disk.files.keys().chain(&disk.dirs).cloned());
+                }
+                disk.db = Some((name, db.clone()));
+            });
+            send(&db, names).map_err(|e| describe(&e))?
+        }
+    };
+    finished(&sent).await
+}
+/// Waits `ms`, or until something else changes.
+async fn pause(ms: i32) {
+    let window = web_sys::window().expect("files are mounted from a window");
+    let mut timer = None;
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        timer = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+            .ok();
+        DISK.with(|disk| disk.borrow_mut().wake = Some(resolve));
     });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    DISK.with(|disk| disk.borrow_mut().wake = None);
+    if let Some(timer) = timer {
+        window.clear_timeout_with_handle(timer);
+    }
 }
 /// Starts one transaction that makes `names` in IndexedDB match memory.
 fn send(db: &IdbDatabase, names: &BTreeSet<String>) -> Result<IdbTransaction, JsValue> {
@@ -681,7 +708,12 @@ async fn open(name: &str) -> Result<(IdbDatabase, bool), JsValue> {
 /// Has the browser ask before the page closes while changes are not stored.
 fn guard_leaving() {
     let ask = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
-        if save_error().is_some() {
+        // Changes waiting behind a transaction are not sent yet either.
+        let unsaved = DISK.with(|disk| {
+            let disk = disk.borrow();
+            disk.failure.is_some() || !disk.changed.is_empty()
+        });
+        if unsaved {
             event.prevent_default();
         }
     });
