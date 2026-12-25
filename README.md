@@ -122,6 +122,9 @@ It downloads everything at once behind one progress bar, unpacks it with
 downloads only the files that changed, and drops the rest. The game reads
 its files with `shell::page_files().await`.
 
+`tools/test_web_storage.py` tests `starboard::fs` in a headless browser (a full
+store, overlapping writes, retries, reloads); it needs Playwright for Python.
+
 ## The browser, in short
 
 - WebGPU where it works, else WebGL2 (below). Compute shaders and storage
