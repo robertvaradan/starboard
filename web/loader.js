@@ -22,28 +22,73 @@
 //
 // The game's other files reach it through window.starboardFiles, a promise
 // of their bytes by path without ".gz"; shell::page_files reads it.
+//
+// Every English text the player can be shown can be replaced with start's
+// `text`. The loader puts the result in window.starboardText, where the wasm
+// reads it.
+
+// The English defaults, one `key: "value",` per line in JSON's string syntax:
+// a test compares them with those in src/text.rs.
+const TEXT = {
+  downloading: "Downloading",
+  noWebGpu: "This browser has no WebGPU.\nTry a recent Chrome, Edge, Safari or Firefox.",
+  loadFailed: "{error}",
+  noGraphics: "{error}",
+  downloadFailed: "{error}",
+  errorName: "Error",
+  fileFailed: "{path}: HTTP {status}",
+  noCanvas: "The page has no canvas for the game",
+  storageFull: "Storage is full",
+  writeStopped: "The browser stopped the write",
+  noStorage: "This browser keeps no IndexedDB, so nothing can be saved",
+  storageOpenFailed: "Cannot open this browser's storage",
+};
+
+// Puts each {name} in `values` into the template, in one pass, so a value
+// holding braces stays as it is.
+const fill = (template, values) =>
+  template.replace(/\{(\w+)\}/g, (all, name) => (Object.hasOwn(values, name) ? String(values[name]) : all));
 
 /**
  * @param {object} options
  * @param {string} options.cache Name of the Cache API cache, one per game.
  * @param {number} [options.share] How much of the bar the downloads fill (0 to 1).
  * @param {(line: string) => void} [options.log] Where to report each file's source.
+ * @param {Partial<typeof TEXT>} [options.text] The player's wording, by the keys
+ *   of TEXT above; what is left out stays English. {error}, {path} and {status}
+ *   are filled in where a text has them. Keys it doesn't know and values that aren't strings are ignored.
  */
-export async function start({ cache: name, share = 0.6, log = (line) => console.log(line) }) {
+export async function start({ cache: name, share = 0.6, log = (line) => console.log(line), text }) {
+  const words = { ...TEXT };
+  for (const key of Object.keys(TEXT)) {
+    if (typeof text?.[key] === "string") words[key] = text[key];
+  }
+  window.starboardText = words;
   const status = document.getElementById("status");
   const bar = document.getElementById("bar");
+  // Replaces the English the page's own markup may start the bar with.
+  if (bar && typeof text?.downloading === "string") bar.dataset.label = words.downloading;
   const show = (done) => {
     if (!bar) return;
     bar.style.setProperty("--done", done);
     bar.style.setProperty("--seconds", "0.2s");
-    bar.dataset.label = "Downloading";
+    bar.dataset.label = words.downloading;
   };
   if (!navigator.gpu) {
-    status.textContent = "This browser has no WebGPU.\nTry a recent Chrome, Edge, Safari or Firefox.";
+    status.textContent = words.noWebGpu;
     return;
   }
+  // What fetch or reading its body throws when no answer arrives, as opposed to
+  // an HTTP error status. Worded by downloadFailed, not loadFailed.
+  const unreached = new Set();
+  const network = (work) =>
+    work.catch((e) => {
+      if (e instanceof TypeError) unreached.add(e);
+      throw e;
+    });
   try {
-    const manifest = await (await fetch("build.json", { cache: "no-cache" })).json();
+    const answer = await network(fetch("build.json", { cache: "no-cache" }));
+    const manifest = await network(answer.json());
     log(`build ${manifest.build}`);
     const address = ([path, , hash]) => new URL(`${path}?v=${hash}`, location.href).href;
     const cache = await openCache(name, manifest.files.map(address), log);
@@ -57,14 +102,18 @@ export async function start({ cache: name, share = 0.6, log = (line) => console.
       let response = cache && (await cache.match(url));
       log(`${response ? "cached" : "download"} ${path}`);
       if (!response) {
-        response = await fetch(url);
-        if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+        response = await network(fetch(url));
+        if (!response.ok) {
+          const failure = new Error(fill(words.fileFailed, { path, status: response.status }));
+          failure.name = words.errorName;
+          throw failure;
+        }
         if (cache) cache.put(url, response.clone()).catch((e) => log(`not cached ${path}: ${e}`));
       }
       const reader = response.body.getReader();
       const chunks = [];
       for (;;) {
-        const { done, value } = await reader.read();
+        const { done, value } = await network(reader.read());
         if (done) break;
         chunks.push(value);
         received += value.length;
@@ -96,7 +145,8 @@ export async function start({ cache: name, share = 0.6, log = (line) => console.
     const game = await import(URL.createObjectURL(new Blob([glue], { type: "text/javascript" })));
     await game.default({ module_or_path: await wasm.arrayBuffer() });
   } catch (e) {
-    status.textContent = String(e);
+    const template = unreached.has(e) ? words.downloadFailed : words.loadFailed;
+    status.textContent = fill(template, { error: String(e) });
   }
 }
 

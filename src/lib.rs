@@ -13,6 +13,8 @@ pub mod headless;
 pub mod msaa;
 pub mod pointer;
 pub mod shell;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod text;
 pub mod time;
 pub mod view_size;
 pub mod widgets;

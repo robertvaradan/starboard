@@ -73,6 +73,7 @@ pub use web::*;
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
+    use crate::text;
     use anyhow::{Context, Result, anyhow};
     use eframe::egui_wgpu::WgpuConfiguration;
     use wasm_bindgen::JsCast;
@@ -168,6 +169,10 @@ mod web {
 
     /// Runs the app on the canvas `canvas_id` until the page closes. Call
     /// from `main` on wasm; it returns at once and runs on the page's loop.
+    ///
+    /// A failure to start is shown in `status_id`, worded by the page's
+    /// `window.starboardText` where it sets one: `noGraphics` when there is
+    /// no adapter or surface to draw with, `loadFailed` otherwise.
     pub fn run(
         canvas_id: &'static str,
         status_id: &'static str,
@@ -181,7 +186,7 @@ mod web {
                 let canvas = web_sys::window()
                     .and_then(|w| w.document())
                     .and_then(|d| d.get_element_by_id(canvas_id))
-                    .context("The page has no canvas for the game")?
+                    .with_context(|| text::NO_CANVAS.get())?
                     .dyn_into::<web_sys::HtmlCanvasElement>()
                     .map_err(|_| anyhow!("#{canvas_id} is not a canvas"))?;
                 let options = eframe::WebOptions {
@@ -196,7 +201,12 @@ mod web {
             .await;
             match outcome {
                 Ok(()) => show_status(status_id, ""),
-                Err(e) => show_status(status_id, &format!("{e:#}")),
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    let template = text::start_failure(&error).get();
+                    let message = text::fill(&template, &[("error", &error)]);
+                    show_status(status_id, &message);
+                }
             }
         });
     }

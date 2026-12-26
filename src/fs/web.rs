@@ -13,6 +13,10 @@
 //!
 //! Paths are Unix-style. Relative paths start at the root, which stands in
 //! for the native game's working directory.
+//!
+//! The messages a player may be shown can be worded by the page, through
+//! `window.starboardText` (see the README).
+use crate::text;
 use anyhow::{Context, anyhow};
 use std::{
     cell::{Cell, RefCell},
@@ -231,13 +235,13 @@ async fn finished(transaction: &IdbTransaction) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(_) => Err(transaction
             .error()
-            .map_or_else(|| "The browser stopped the write".into(), |e| describe(&e))),
+            .map_or_else(|| text::WRITE_STOPPED.get(), |e| describe(&e))),
     }
 }
 fn describe(e: &JsValue) -> String {
     match e.dyn_ref::<DomException>() {
         // Browsers leave this one's message empty or unhelpful.
-        Some(e) if e.name() == "QuotaExceededError" => "Storage is full".into(),
+        Some(e) if e.name() == "QuotaExceededError" => text::STORAGE_FULL.get(),
         Some(e) if !e.message().is_empty() => e.message(),
         Some(e) => e.name(),
         None => e.as_string().unwrap_or_else(|| format!("{e:?}")),
@@ -688,7 +692,7 @@ async fn open(name: &str) -> Result<(IdbDatabase, bool), JsValue> {
     let factory = web_sys::window()
         .ok_or("No browser window")?
         .indexed_db()?
-        .ok_or("This browser keeps no IndexedDB, so nothing can be saved")?;
+        .ok_or_else(|| text::NO_STORAGE.get())?;
     let open: IdbOpenDbRequest = factory.open_with_u32(name, 1)?;
     let created = Rc::new(Cell::new(false));
     let upgrade = Closure::<dyn FnMut()>::new({
@@ -733,7 +737,7 @@ pub async fn mount(name: &str) -> anyhow::Result<()> {
     let (db, _) = open(name)
         .await
         .map_err(js)
-        .context("Cannot open this browser's storage")?;
+        .with_context(|| text::STORAGE_OPEN_FAILED.get())?;
     // Both requests go out before awaiting: the transaction closes once idle.
     let store = db
         .transaction_with_str(STORE)
