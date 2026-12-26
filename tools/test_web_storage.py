@@ -71,15 +71,16 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def build():
+def build(example="web_storage", page=PAGE):
+    """Builds the example for the browser into a folder to serve, `page` in it."""
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     subprocess.run(["cargo", "build", "--locked", "--target", "wasm32-unknown-unknown",
-                    "-p", "starboard", "--example", "web_storage"], cwd=ROOT, check=True)
-    out = target / "web-storage-test"
+                    "-p", "starboard", "--example", example], cwd=ROOT, check=True)
+    out = target / f"{example.replace('_', '-')}-test"
     shutil.rmtree(out, ignore_errors=True)
     subprocess.run(["wasm-bindgen", "--target", "web", "--no-typescript", "--out-dir", str(out),
-                    str(target / "wasm32-unknown-unknown/debug/examples/web_storage.wasm")], check=True)
-    (out / "index.html").write_text(PAGE, encoding="utf-8")
+                    str(target / f"wasm32-unknown-unknown/debug/examples/{example}.wasm")], check=True)
+    (out / "index.html").write_text(page, encoding="utf-8")
     return out
 
 
