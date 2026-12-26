@@ -124,6 +124,75 @@ its files with `shell::page_files().await`.
 
 `tools/test_web_storage.py` tests `starboard::fs` in a headless browser (a full
 store, overlapping writes, retries, reloads); it needs Playwright for Python.
+`tools/test_web_text.py` tests the loading path's wording the same way.
+
+## Translating the loading text
+
+Everything the player can be shown while the game loads, and the storage
+messages, is English unless the page gives its own wording to `start`:
+
+```js
+start({ cache: "my-game", text: { downloading: "Téléchargement" } });
+```
+
+| Key | English default | Shown when |
+| --- | --- | --- |
+| `downloading` | `Downloading` | files are downloading: the bar's `data-label` |
+| `noWebGpu` | `This browser has no WebGPU.\nTry a recent Chrome, Edge, Safari or Firefox.` | the loader finds no `navigator.gpu` |
+| `loadFailed` | `{error}` | the game fails to start, in any way not listed here |
+| `noGraphics` | `{error}` | no adapter or surface can be created to draw with |
+| `downloadFailed` | `{error}` | a download gets no answer, or the connection drops |
+| `fileFailed` | `{path}: HTTP {status}` | a required file is answered with an HTTP error; shown through `loadFailed` |
+| `errorName` | `Error` | the word `fileFailed` is prefixed with, as in `Error: game.js: HTTP 404`; empty for no prefix |
+| `noCanvas` | `The page has no canvas for the game` | `shell::run` finds no canvas; shown through `loadFailed` |
+| `storageFull` | `Storage is full` | a change can't be saved (`fs::save_error`) |
+| `writeStopped` | `The browser stopped the write` | a change can't be saved (`fs::save_error`) |
+| `noStorage` | `This browser keeps no IndexedDB, so nothing can be saved` | `fs::mount` fails |
+| `storageOpenFailed` | `Cannot open this browser's storage` | `fs::mount` fails; the reason follows it |
+
+`{error}`, `{path}` and `{status}` are replaced with that text wherever they
+appear. All are optional: a text without one just leaves the detail out. A key
+left out, or given something that isn't a string, stays English.
+
+For example, in English or French by the browser's language:
+
+```html
+<div id="status" style="white-space: pre-line"></div><div id="bar"><div></div></div>
+<script type="module">
+  import { start } from "./starboard-loader.js";
+  const french = {
+    downloading: "Téléchargement",
+    noWebGpu: "Ce navigateur n'a pas WebGPU.\nEssayez une version récente de Chrome, Edge, Safari ou Firefox.",
+    loadFailed: "Le jeu n'a pas pu démarrer : {error}",
+    noGraphics: "Impossible d'afficher le jeu sur cet appareil.",
+    downloadFailed: "Le téléchargement a échoué. Vérifiez votre connexion.",
+    errorName: "Erreur",
+    fileFailed: "{path} : erreur HTTP {status}",
+    noCanvas: "La page n'a pas de zone de jeu",
+    storageFull: "L'espace de stockage est plein",
+    writeStopped: "Le navigateur a interrompu l'écriture",
+    noStorage: "Ce navigateur n'a pas IndexedDB, rien ne peut être enregistré",
+    storageOpenFailed: "Impossible d'ouvrir le stockage du navigateur",
+  };
+  // English is built in.
+  start({ cache: "my-game", text: navigator.language.startsWith("fr") ? french : {} });
+</script>
+```
+
+Give the bar no `data-label` of its own, or the page's one shows until the
+loader sets it.
+
+A page that doesn't use the loader sets `window.starboardText`, an object with
+the same keys, before the wasm runs; the wasm reads the keys of `noGraphics`,
+`loadFailed`, `noCanvas` and the four storage messages. The loader replaces it
+with what `text` makes of the defaults.
+
+Not covered: the browser's own question before leaving a page with unsaved
+changes (browsers show their own wording there), messages meant for developers
+(file errors such as "No such file or folder", a canvas id that names something
+else, the console), and whatever `{error}` holds, which is the browser's, a
+library's or the game's own message. `shell::show_progress` already shows the
+label the game gives it.
 
 ## The browser, in short
 
