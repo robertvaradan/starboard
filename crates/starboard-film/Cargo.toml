@@ -1,0 +1,23 @@
+[package]
+name = "starboard-film"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Filming for starboard games: a fixed frame clock, camera paths, PNG or ffmpeg pictures and the game's mix in lockstep"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/robertvaradan/starboard"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1.0"
+starboard-audio = { path = "../../audio" }
+
+# Writing files and running ffmpeg is native only; the rest builds anywhere.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+starboard = { path = "../.." }
+
+# Headless GPU tests: a native adapter if there is one (skipped otherwise).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "0.4"
+wgpu = { version = "=27.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "metal"] }

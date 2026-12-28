@@ -92,6 +92,18 @@ starboard-audio = { git = "https://github.com/robertvaradan/starboard" }
   step with a headless run's frames, or nowhere.
 - `bank` decodes mono Ogg Vorbis (pure Rust) and 16-bit mono WAV.
 
+## Filming: starboard-film
+
+An optional crate (`crates/starboard-film/`) for trailers: a fixed frame clock
+at any rate, smooth camera paths, pictures as PNGs or piped to `ffmpeg`, the
+`starboard-audio` mix in step with them, and a report of anything missed. It
+is not a default member, so it costs nothing unless a game depends on it. See
+[docs/filming.md](docs/filming.md).
+
+```toml
+starboard-film = { git = "https://github.com/robertvaradan/starboard" }
+```
+
 ## Building for the browser
 
 `tools/build-web.sh` builds the wasm, runs `wasm-bindgen --target web`, and
