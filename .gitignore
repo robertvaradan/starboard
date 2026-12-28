@@ -1,1 +1,16 @@
 /target
+
+# --- Shared by all game repos (source: ~/.claude/gitignore-common.txt on the PC) ---
+# macOS and Windows folder clutter
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+# Logic Pro: autosaves (their names have colons, which Windows can't check out), backups, undo
+# history, and files it makes again by itself. The song (ProjectData) and Media/ stay in git.
+**/*.logicx/**/Autosave/
+**/*.logicx/**/Project File Backups/
+**/*.logicx/**/Undo Data.nosync/
+**/*.logicx/**/Freeze Files.nosync/
+**/*.logicx/**/WindowImage.jpg
+# --- end shared ---
